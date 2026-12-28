@@ -1,0 +1,513 @@
+#!/usr/bin/env bash
+#
+# Run one agent task, or drain the inbox. Runs on the agent host as the `agent` user.
+#
+#   agent-runner              drain $QUEUE/inbox, oldest first, one at a time.
+#                             Started by agent-queue.service when
+#                             agent-queue.path sees a *.job file appear.
+#   agent-runner <id>         run exactly $QUEUE/running/<id>.job and exit.
+#                             Started by `systemd-run --user --unit=lab-job-<id>`
+#                             from workflows/job_admit on the worker pool.
+#
+# The whole point of this box is that a run outlives the laptop that started
+# it. `lab-task` drops a job file and returns; this runs it whether or not
+# anyone is attached, and reports the outcome to the phone and to the event
+# spine rather than to a terminal nobody is watching. See README.md.
+#
+# WHY BOTH, AND WHY HATCHET NOW OWNS ONE OF THEM
+#
+# This file used to carry an argument against putting the queue on Hatchet:
+# Hatchet's workers run a CI-built image holding the lab's read-only PVE/PBS
+# tokens, and this runs an agent with `--dangerously-skip-permissions`, so
+# merging them would quietly hand the agent the worker's credentials.
+#
+# That objection was about CREDENTIALS, and the split it asks for now exists --
+# the pool on this box is a separate process reading a separate .env, holding no
+# PVE or PBS token, with install.sh refusing to start if it finds one. So the
+# single-id mode above exists, and **this script is otherwise unchanged**: what
+# Hatchet gained is a durable WAIT around the run, not the run itself. A
+# three-hour job inside a Hatchet step dies with its worker and nothing brings
+# it back; systemd owns the process here and the watch resumes on the far side.
+# docs/agent-jobs-plan.md §4.
+#
+# The drain stays, is still triggered by the path unit, and is the fallback that
+# shares no dependency with Caddy, NATS, Hatchet or Postgres -- which matters
+# precisely when the job you need to run is the one that fixes one of those.
+#
+# NOT -e. A task that fails must not kill the drain -- the remaining jobs still
+# deserve to run, and the failure has to reach the notify legs at the bottom of
+# the loop rather than exiting from the middle of it.
+set -uo pipefail
+
+QUEUE="${AGENT_QUEUE:-/var/lib/agent/queue}"
+INBOX="$QUEUE/inbox"
+RUNNING="$QUEUE/running"
+DONE="$QUEUE/done"
+CONF="${AGENT_CONF:-/etc/agent/agent.conf}"
+LIB="${AGENT_LIB:-/usr/local/lib/agent}"
+TAG=agent-runner
+
+# What a job gets when it names neither. Opus at max effort, set 2026-09-20.
+#
+# The reasoning is about who is watching: a queued job runs unattended for up to
+# an hour, and nobody reads the transcript until it is finished. The marginal cost
+# of more thinking is small next to the cost of a confidently wrong answer that
+# nobody was there to interrupt -- which is the opposite of the tradeoff for an
+# interactive session, where you see it going wrong in the first ten seconds.
+#
+# ⚠️ HERE rather than in lab-task, so EVERY front door inherits it. lab-task is
+# one client; agent-jobs-plan.md adds a skill and an MCP server that post job
+# files of their own, and a default living in one client would silently not apply
+# to the others. An explicit --model / --effort still wins.
+#
+# This moves to docs/job-policy.tsv in phase 1 of agent-jobs-plan.md, where
+# changing it is a commit and not a deploy -- the same reason rc-policy.tsv holds
+# the RC defaults.
+DEFAULT_MODEL="${AGENT_DEFAULT_MODEL:-opus}"
+DEFAULT_EFFORT="${AGENT_DEFAULT_EFFORT:-max}"
+
+# Runs as the unprivileged `agent` user, not root -- see README.md. Claude Code
+# refuses --dangerously-skip-permissions outright when euid is 0, which is the
+# proximate reason, but it is also just the right shape: the isolation boundary
+# for this box is the container, and there is no reason for the thing inside it
+# to also be uid 0.
+: "${HOME:=/home/agent}"
+export HOME
+export PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+log() { logger -t "$TAG" -- "$*"; printf '%s %s\n' "$(date -Is)" "$*" >&2; }
+
+# Notification credentials. Seeded by deploy.sh from the copies that already
+# exist on hypervisor-01 -- this container's ssh key is authorized on Gitea and
+# nowhere else, so it cannot go and fetch them itself. Absent is survivable:
+# the run still happens and the log is still written, you just do not get told.
+# shellcheck source=/dev/null
+[[ -r "$CONF" ]] && . "$CONF"
+
+mkdir -p "$INBOX" "$RUNNING" "$DONE"
+
+JOB_ID="${1:-}"
+
+# Single-drain guarantee, for the DRAIN ONLY. systemd will not re-trigger a
+# path unit while its service is active, so this is belt and braces -- but the
+# failure it prevents is two agents editing one checkout at once, which is bad
+# enough to be worth a lock file. -n rather than -w: if a drain is already
+# running it will pick up whatever we were triggered for, so exiting is
+# correct, not a lost job.
+#
+# ⚠️ A SINGLE-ID RUN DOES NOT TAKE THIS LOCK, and that is the point of the
+# worktrees rather than an oversight. Each Hatchet job runs in its own `git
+# worktree add` under /home/agent/jobs/<id> (docs/agent-jobs-plan.md §7), so
+# the shared checkout this lock protects is not the thing they are editing.
+# Concurrency becomes a number in docs/job-policy.tsv instead of a filesystem
+# fact -- and taking the lock here would make that number a lie, by serialising
+# jobs behind a drain they have nothing to do with.
+take_drain_lock() {
+  exec 9>"${RUNTIME_DIRECTORY:-/tmp}/agent-queue.lock"
+  if ! flock -n 9; then
+    log "another drain holds the lock -- it will pick up this job too"
+    exit 0
+  fi
+}
+
+# --- notification legs ---------------------------------------------------
+#
+# Both unconditional, both log when they fail, for the reason spelled out in
+# lab/host/smartd/smartd-notify.sh: the ntfy leg it replaced failed open and
+# silent, and an alert path you cannot tell is broken is worse than none.
+
+notify_phone() {
+  local title=$1 body=$2 prio=$3
+  if [[ -z "${PUSHOVER_APP_TOKEN:-}" || -z "${PUSHOVER_USER_KEY:-}" ]]; then
+    log "FAILED to alert via Pushover: no credentials in $CONF"
+    return
+  fi
+  curl -fsS --max-time 10 -o /dev/null \
+    --form-string "token=${PUSHOVER_APP_TOKEN}" \
+    --form-string "user=${PUSHOVER_USER_KEY}" \
+    --form-string "priority=${prio}" \
+    --form-string "title=${title}" \
+    --form-string "message=${body}" \
+    https://api.pushover.net/1/messages.json \
+    || log "FAILED to alert via Pushover"
+}
+
+notify_spine() {
+  local subject=$1 payload=$2
+  if [[ -z "${INGRESS_TOKEN:-}" ]]; then
+    log "no INGRESS_TOKEN -- skipping the event spine leg"
+    return
+  fi
+  curl -fsS --max-time 10 -o /dev/null \
+    -X POST "https://hook.example.internal/publish/${subject}" \
+    -H "Authorization: Bearer ${INGRESS_TOKEN}" \
+    -H 'Content-Type: application/json' \
+    -d "$payload" \
+    || log "FAILED to publish to the event spine"
+}
+
+# --- Claude's usage limit ------------------------------------------------
+#
+# A run that hits the account's usage limit is not a failed job. It is a job
+# that was STOPPED, part way, by something that lifts at a known time -- and
+# every job after it fails the same way in three seconds until then. Found on
+# 2026-10-12: a name-nexus job ran 21 minutes and 55 turns, committed in its
+# worktree, and ended "You've hit your session limit · resets 2:30am
+# (America/Los_Angeles)" as status=failed; the job queued behind it was started
+# straight into the same limit and failed in 3s for $0. The limit is recorded
+# here as its own status, `limited`, and in $LIMIT_FILE, which job_admit and
+# job_queue_watch read before starting anything (docs/agent-jobs-plan.md §5,
+# "A limit is not a slot").
+#
+# Three signals, any one of them, and only ever with is_error=true -- a job
+# whose ANSWER mentions a session limit is not a job that hit one:
+#   * result.api_error == "usage_limit_reached"  (the CLI since ~2026-10; null before)
+#   * the result text, which every version so far has carried
+#   * a rate_limit_event with status "rejected" AND result.api_error_status 429
+# The reset time comes from that rejected event's `resetsAt` (epoch seconds),
+# and from the text only when there is no such event.
+LIMIT_FILE="$QUEUE/limit.json"
+# Not a bare "limit reached": an output-token or turn limit is an ordinary failure,
+# and reading it as this would hold the whole queue for an hour.
+LIMIT_RE='(hit|reached) your [a-z0-9 -]*limit|(usage|session|weekly|[0-9]-hour) limit reached'
+
+# Epoch seconds from the result text, or nothing. The shapes seen so far:
+#   "You've hit your session limit · resets 2:30am (America/Los_Angeles)"
+#   "... resets Oct 15, 9am (Europe/London)"
+#   "Claude AI usage limit reached|1760000000"      (older CLIs)
+# GNU date reads all of the first two, comma included -- checked on the agent host. A bare
+# time is today's, so one already behind the run's end is tomorrow's.
+limit_reset_from_text() {
+  local text=$1 after=$2 when tz epoch
+  local epoch_re='\|([0-9]{9,})$' resets_re='resets ([^(]+)(\(([^)]+)\))?'
+  if [[ "$text" =~ $epoch_re ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"; return 0
+  fi
+  [[ "$text" =~ $resets_re ]] || return 0
+  when="${BASH_REMATCH[1]//,/}"; tz="${BASH_REMATCH[3]:-}"
+  when="${when%"${when##*[![:space:]]}"}"
+  # An empty TZ is UTC to glibc, not "the box's zone", so it is only set when
+  # the text named one.
+  if [[ -n "$tz" ]]; then
+    epoch="$(TZ="$tz" date -d "$when" +%s 2>/dev/null)" || return 0
+  else
+    epoch="$(date -d "$when" +%s 2>/dev/null)" || return 0
+  fi
+  [[ "$epoch" =~ ^[0-9]+$ ]] || return 0
+  (( epoch <= after )) && epoch=$((epoch + 86400))
+  printf '%s' "$epoch"
+}
+
+# --- one job -------------------------------------------------------------
+#
+# Extracted from the drain loop on 2026-09-20 so that a single-id run and a
+# drained run are the SAME code. The alternative -- a second path for Hatchet
+# jobs -- would be two implementations of the is_error trap, the stdin
+# redirect and the status derivation, and the second one would be the one that
+# forgot which.
+
+run_one() {
+  local id=$1 active=$2
+  local prompt cwd model tmo pull by resume preamble full args
+  local started ended elapsed rc status is_error final session turns cost
+  local head body detail
+  local api_error api_status limit_info resets_epoch resets_at limit_kind reset_local
+  local unpushed dirty work
+
+  # Defaults here rather than in lab-task, so a hand-written job file with just
+  # a prompt in it still runs. jq -e distinguishes "absent" from "empty".
+  prompt="$(jq -r '.prompt // ""' "$active")"
+  cwd="$(jq -r '.cwd // ""' "$active")"
+  [[ -n "$cwd" ]] || cwd="$HOME/src/workspace-repo"
+  model="$(jq -r '.model // ""' "$active")"
+  effort="$(jq -r '.effort // ""' "$active")"
+  # The job file wins; these fill the gap when it named nothing.
+  model="${model:-$DEFAULT_MODEL}"
+  effort="${effort:-$DEFAULT_EFFORT}"
+  tmo="$(jq -r '.timeout // 3600' "$active")"
+  pull="$(jq -r '.pull // true' "$active")"
+  by="$(jq -r '.submitted_by // "unknown"' "$active")"
+  resume="$(jq -r '.resume // ""' "$active")"
+  # Written by labfn/jobs.py for a worktree job: the standing instruction that
+  # the run is ALREADY isolated and must not create a second worktree. Carried
+  # in the prompt rather than in a system-prompt flag so it lands in the
+  # transcript -- `lab-task log <id>` then shows the contract that was actually
+  # in force for that run.
+  preamble="$(jq -r '.preamble // ""' "$active")"
+
+  if [[ -z "$prompt" ]]; then
+    log "[$id] empty prompt -- discarding"
+    mv -f "$active" "$DONE/$id.job"
+    printf '{"id":"%s","status":"invalid","reason":"empty prompt"}\n' "$id" >"$DONE/$id.status"
+    return 0
+  fi
+
+  [[ -d "$cwd" ]] || { log "[$id] cwd $cwd does not exist -- falling back to $HOME"; cwd="$HOME"; }
+
+  log "[$id] starting (by=$by cwd=$cwd timeout=${tmo}s model=${model:-default} effort=${effort:-default})"
+
+  # FLAT, with a top-level `source`, for the reason spelled out at the finish
+  # leg below. The id is in the SUBJECT as well as the body: bridge.py reads it
+  # from there for the Hatchet event scope, so a job is still routable to its
+  # watch if this payload ever loses a field.
+  notify_spine "lab.job.${id}.started" \
+    "$(jq -cn --arg id "$id" --arg by "$by" --arg c "$cwd" --arg p "${prompt:0:200}" \
+              --argjson t "$tmo" \
+       '{source:"agent",id:$id,cwd:$c,timeout_s:$t,submitted_by:$by,prompt:$p}')"
+
+  # Bring the checkout up to date, but never at the cost of the run. --ff-only
+  # so a dirty tree or a diverged branch fails loudly here instead of producing
+  # a merge commit nobody asked for; the task proceeds either way against
+  # whatever is actually on disk, and the log says which.
+  #
+  # A worktree job sets pull=false: its branch was cut from a freshly fetched
+  # origin moments ago and has no upstream to fast-forward from, so the only
+  # thing this could produce is a confusing line in the log.
+  if [[ "$pull" == "true" && -d "$cwd/.git" ]]; then
+    if git -C "$cwd" pull --ff-only --quiet 2>>"$DONE/$id.err"; then
+      log "[$id] checkout fast-forwarded to $(git -C "$cwd" rev-parse --short HEAD)"
+    else
+      log "[$id] pull --ff-only declined; running against the tree as it stands"
+    fi
+  fi
+
+  full="$prompt"
+  [[ -n "$preamble" ]] && full="$preamble"$'\n\n'"$prompt"
+
+  args=(-p "$full"
+        --dangerously-skip-permissions
+        --output-format stream-json --verbose)
+  [[ -n "$model" ]] && args+=(--model "$model")
+  [[ -n "$effort" ]] && args+=(--effort "$effort")
+  [[ -n "$resume" ]] && args+=(--resume "$resume")
+
+  started=$(date +%s)
+
+  # </dev/null is load-bearing: without it `claude -p` spends three seconds
+  # waiting on a stdin that is never coming and says so on stderr. Under
+  # systemd there is no tty to notice that, so it just looks like slow startup.
+  #
+  # --kill-after gives a wedged run 30s to die politely before SIGKILL. timeout
+  # returns 124 on expiry, which is why the status logic below treats it
+  # separately from an ordinary non-zero exit.
+  # LAB_JOB_ID: what `lab-pause` and `lab-sandbox` put in `by` (job:<id>), so
+  # the class rules know an agent is asking (docs/lifecycle-plan.md §3.2, §6).
+  # DESK_CLIENT_*: `desk order` signs in as svc-agent with client credentials,
+  # and its orders are for job:$LAB_JOB_ID (docs/catalog-plan.md §6.1). Only when
+  # the secret is there: without it, desk would try a device-code sign-in as
+  # svc-agent, which is not that client's flow.
+  desk_env=()
+  [[ -r /etc/desk/svc-agent.secret ]] \
+    && desk_env=(DESK_CLIENT_ID=svc-agent DESK_CLIENT_SECRET_FILE=/etc/desk/svc-agent.secret)
+  ( cd "$cwd" && env LAB_JOB_ID="$id" "${desk_env[@]}" timeout --signal=TERM --kill-after=30 "$tmo" \
+      claude "${args[@]}" ) \
+    </dev/null >"$DONE/$id.jsonl" 2>>"$DONE/$id.err"
+  rc=$?
+
+  ended=$(date +%s)
+  elapsed=$((ended - started))
+
+  # THE TRAP: `result.subtype` is "success" even on a failed run -- an expired
+  # OAuth session comes back as subtype=success, is_error=true. Anything that
+  # branches on subtype reports failures as successes. Branch on is_error, and
+  # on the exit code, and treat either one as failure.
+  is_error="$(jq -r 'select(.type=="result") | .is_error // false' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  final="$(jq -r 'select(.type=="result") | .result // ""' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  session="$(jq -r 'select(.type=="system" and .subtype=="init") | .session_id // ""' "$DONE/$id.jsonl" 2>/dev/null | head -1)"
+  turns="$(jq -r 'select(.type=="result") | .num_turns // 0' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  cost="$(jq -r 'select(.type=="result") | .total_cost_usd // 0' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+
+  api_error="$(jq -r 'select(.type=="result") | .api_error // ""' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  api_status="$(jq -r 'select(.type=="result") | .api_error_status // ""' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  limit_info="$(jq -c 'select(.type=="rate_limit_event" and .rate_limit_info.status=="rejected")
+                       | .rate_limit_info' "$DONE/$id.jsonl" 2>/dev/null | tail -1)"
+  resets_epoch="" resets_at="" limit_kind="" reset_local=""
+
+  if [[ $rc -eq 124 || $rc -eq 137 ]]; then
+    status=timeout
+    [[ -n "$final" ]] || final="Killed after ${tmo}s without finishing."
+  elif [[ "$is_error" == "true" ]] \
+       && { [[ "$api_error" == "usage_limit_reached" ]] \
+            || [[ "$(printf '%s' "$final" | tr '[:upper:]' '[:lower:]')" =~ $LIMIT_RE ]] \
+            || [[ -n "$limit_info" && "$api_status" == "429" ]]; }; then
+    # Before `failed`, which it would otherwise be: is_error is true and rc is 1.
+    status=limited
+    resets_epoch="$(jq -r '.resetsAt // empty' <<<"$limit_info" 2>/dev/null)"
+    limit_kind="$(jq -r '.rateLimitType // empty' <<<"$limit_info" 2>/dev/null)"
+    [[ "$resets_epoch" =~ ^[0-9]+$ ]] || resets_epoch="$(limit_reset_from_text "$final" "$ended")"
+    # Milliseconds, if a later CLI ever switches: no reset is 30,000 years away.
+    [[ "$resets_epoch" =~ ^[0-9]{13,}$ ]] && resets_epoch=$((resets_epoch / 1000))
+    if [[ "$resets_epoch" =~ ^[0-9]+$ ]]; then
+      resets_at="$(date -u -d "@$resets_epoch" +%Y-%m-%dT%H:%M:%S+00:00)"
+      reset_local="$(date -d "@$resets_epoch" '+%a %H:%M %Z')"
+    fi
+  elif [[ $rc -ne 0 || "$is_error" == "true" ]]; then
+    status=failed
+    [[ -n "$final" ]] || final="claude exited $rc with no result event; see $id.err"
+  else
+    status=completed
+  fi
+
+  # Render second, so a renderer bug cannot cost us the status we just derived.
+  # The raw stream stays on disk either way.
+  if ! jq -r -f "$LIB/render.jq" "$DONE/$id.jsonl" >"$DONE/$id.log" 2>>"$DONE/$id.err"; then
+    log "[$id] render failed -- raw stream kept at $DONE/$id.jsonl"
+    cp -f "$DONE/$id.jsonl" "$DONE/$id.log" 2>/dev/null || true
+  fi
+
+  mv -f "$active" "$DONE/$id.job"
+
+  # What a run that did not finish leaves behind, because a person now has to
+  # decide what happens to it. On 2026-10-12 the limited job had COMMITTED and
+  # not pushed, and nothing said so: someone had to go and look. Commits on no
+  # remote, and files git would call changed -- both relative to the job's own
+  # tree, which for a Hatchet job is its worktree under /home/agent/jobs.
+  unpushed="" dirty="" work=""
+  if [[ "$status" != "completed" && -e "$cwd/.git" ]]; then
+    unpushed="$(git -C "$cwd" rev-list --count HEAD --not --remotes 2>/dev/null)"
+    dirty="$(git -C "$cwd" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    work="$(git -C "$cwd" rev-parse --abbrev-ref HEAD 2>/dev/null) in $cwd: ${unpushed:-?} commit(s) on no remote, ${dirty:-?} file(s) uncommitted"
+  fi
+
+  # The limit, for job_admit and job_queue_watch to read before they start
+  # anything. BEFORE the status file and the spine leg, for the same reason the
+  # status file is before the spine leg: the queue watch wakes on THIS job's
+  # `finished`, and must find the limit already on disk when it does -- which is
+  # exactly the moment the 2026-10-12 queued job was started into it. Dotfile
+  # then rename, so a reader never sees half a file. Latest wins: two jobs
+  # stopped by one limit write the same reset.
+  if [[ "$status" == "limited" ]]; then
+    jq -cn --arg id "$id" --arg s "$session" --arg k "$limit_kind" --arg r "$resets_at" \
+           --arg f "$final" --arg at "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" \
+      '{job_id:$id,session_id:$s,kind:$k,resets_at:$r,message:$f,recorded_at:$at}' \
+      >"$QUEUE/.limit.json.tmp" \
+      && mv -f "$QUEUE/.limit.json.tmp" "$LIMIT_FILE" \
+      || log "[$id] FAILED to record the limit in $LIMIT_FILE -- queued jobs will start into it"
+    log "[$id] usage limit (${limit_kind:-kind unknown}), resets ${resets_at:-at an unknown time}"
+  fi
+
+  # ⚠️ WRITTEN BEFORE THE SPINE LEG, AND THAT ORDER IS LOAD-BEARING.
+  # workflows/job_watch reads this file off local disk before it pages, as its
+  # belt and braces against a finish that reached Hatchet before the wait was
+  # registered. If the event went out first and this write were slow or failed,
+  # the watch could find neither and page about a job that had finished.
+  #
+  # `cwd` is here so a person resuming knows where: `claude --resume` finds a
+  # session by the directory it ran in, so resuming a worktree job from the
+  # shared checkout answers "No conversation found".
+  jq -cn --arg id "$id" --arg st "$status" --arg by "$by" --arg s "$session" \
+         --arg f "$final" --argjson rc "$rc" --argjson el "$elapsed" \
+         --argjson t "${turns:-0}" --argjson c "${cost:-0}" --arg cwd "$cwd" \
+         --arg r "$resets_at" --arg k "$limit_kind" \
+         --arg u "$unpushed" --arg d "$dirty" \
+    '{id:$id,status:$st,exit_code:$rc,duration_s:$el,session_id:$s,
+      turns:$t,cost_usd:$c,submitted_by:$by,result:$f,cwd:$cwd}
+     + (if $st == "limited" then {resets_at:$r,limit_kind:$k} else {} end)
+     + (if $u != "" then {unpushed:($u|tonumber)} else {} end)
+     + (if $d != "" then {uncommitted:($d|tonumber)} else {} end)' >"$DONE/$id.status"
+
+  log "[$id] $status in ${elapsed}s (rc=$rc turns=${turns:-0})"
+
+  # --- tell someone ------------------------------------------------------
+  # head -c, not cut -c: cut truncates every line to N and keeps them all, so a
+  # forty-line result still arrives on the phone as forty lines.
+  head="$(printf '%s' "$prompt" | tr '\n' ' ' | head -c 70)"
+  body="$(printf '%s' "$final" | head -c 700)"
+
+  if [[ "$status" == "completed" ]]; then
+    notify_phone "agent: done — $head" "$body
+
+${elapsed}s · ${turns:-0} turns · \$${cost:-0}
+lab-task log $id" 0
+    detail=completed
+  elif [[ "$status" == "limited" ]]; then
+    # Priority 0, not the 1 a failure gets: nothing is broken and nothing needs
+    # doing before the reset, and a 2:30am limit should not wake anybody.
+    #
+    # ⚠️ NOTHING RESUMES IT. Picking up a half-finished job is a person's call
+    # -- what it was doing may no longer be wanted, or may want a different
+    # instruction -- so this says how, and stops. Queued jobs are a different
+    # case: they have not started, and job_queue_watch holds them for the reset.
+    notify_phone "agent: limited — $head" "$body
+
+Stopped by Claude's ${limit_kind:-usage} limit after ${elapsed}s · ${turns:-0} turns · \$${cost:-0}.
+Resets ${reset_local:-at a time the CLI did not say}. Queued jobs wait for it; nothing resumes this one.
+${work:+Work: $work
+}Session ${session:-unknown}. To carry on after the reset:
+lab-task --cwd $cwd --no-pull resume $id \"carry on from where you stopped\"" 0
+    detail=limited
+  else
+    notify_phone "agent: $status — $head" "$body
+
+${elapsed}s · rc=$rc
+${work:+Work: $work
+}lab-task log $id" 1
+    detail=failed
+  fi
+
+  # FLAT, with a top-level `source`. The ingress shim (functions/ingress.py,
+  # _generic) takes the POSTed body verbatim as the event's `data` and supplies
+  # `ts` and `source` itself, reading the latter from the body. Sending our own
+  # {ts,source,data} envelope produced events nested as data.data -- which
+  # publishes fine and only bites whoever later writes a consumer. Same shape
+  # as lab/host/smartd/smartd-notify.sh for the same reason.
+  #
+  # `lab.job.<id>.finished` REPLACED lab.agent.task.{completed,failed} on
+  # 2026-09-20 (docs/agent-jobs-plan.md §9). Verified before removing it:
+  # nothing in the repo consumed the old subjects. The outcome now travels in
+  # the payload rather than in the last token, because job_watch subscribes to
+  # one key and must see both.
+  notify_spine "lab.job.${id}.finished" \
+    "$(jq -cn --arg id "$id" --arg st "$status" --arg d "$detail" \
+              --arg by "$by" --arg s "$session" --arg p "$head" --arg f "$body" \
+              --argjson rc "$rc" --argjson el "$elapsed" --argjson c "${cost:-0}" \
+              --arg r "$resets_at" --arg cwd "$cwd" \
+       '{source:"agent",id:$id,job_id:$id,status:$st,outcome:$d,exit_code:$rc,
+         duration_s:$el,cost_usd:$c,session_id:$s,submitted_by:$by,
+         prompt:$p,result:$f,cwd:$cwd}
+        + (if $st == "limited" then {resets_at:$r} else {} end)')"
+}
+
+# --- dispatch ------------------------------------------------------------
+
+if [[ -n "$JOB_ID" ]]; then
+  # Single job, launched by systemd-run from workflows/job_admit. The spec is
+  # already in running/ -- job_admit writes it there rather than to inbox/,
+  # because agent-queue.path globs inbox/*.job and a file landing there would
+  # start a whole second drain of a job that is already running.
+  active="$RUNNING/$JOB_ID.job"
+  if [[ ! -f "$active" ]]; then
+    log "[$JOB_ID] no job file at $active -- nothing to run"
+    exit 1
+  fi
+  run_one "$JOB_ID" "$active"
+  # Exit 0 whatever the job decided. The unit's exit status answers "did the
+  # executor run to completion"; the JOB's outcome is in done/<id>.status and
+  # in lab.job.<id>.finished, which is where job_watch looks. Failing the unit
+  # here would only mean `--collect` garbage-collects a `failed` unit instead
+  # of an `inactive` one, while making the two questions look like one.
+  exit 0
+fi
+
+take_drain_lock
+
+shopt -s nullglob
+jobs_seen=0
+
+# Oldest first, and no `| sort`: ids lead with a sortable timestamp and bash
+# expands a glob in collation order already. Iterating the array rather than a
+# command substitution also keeps a prompt-derived filename with a space in it
+# from splitting into two nonexistent jobs.
+for job in "$INBOX"/*.job; do
+  [[ -f "$job" ]] || continue
+  jobs_seen=$((jobs_seen + 1))
+
+  id="$(basename "$job" .job)"
+  active="$RUNNING/$id.job"
+  mv -f "$job" "$active" || { log "[$id] could not claim job file"; continue; }
+
+  run_one "$id" "$active"
+done
+
+[[ $jobs_seen -gt 0 ]] && log "drained $jobs_seen job(s)"
+exit 0

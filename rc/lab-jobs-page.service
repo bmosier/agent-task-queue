@@ -1,0 +1,44 @@
+# jobs.example.internal -- the agent job tier's status page. docs/agent-jobs-plan.md §10.
+#
+# Separate from agent-rc-worker on purpose: a page that renders the ledger must
+# not be able to take the thing that WRITES the ledger down with it, and a
+# worker restart must not blank the dashboard. Different lifecycles, different
+# units.
+
+[Unit]
+Description=lab jobs: read-only status page for the agent job tier
+Documentation=file:///opt/rc-worker/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+WorkingDirectory=/opt/rc-worker
+# The same env as the worker: it needs the NATS credentials to read LAB_KV and
+# nothing else. It holds the ingress bearer and the Pushover pair too, because
+# they share a file -- but this process never publishes and never pages.
+EnvironmentFile=/etc/lab-rc/rc.env
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ExecStart=/opt/rc-worker/venv/bin/python /opt/rc-worker/jobs-page.py
+
+Restart=always
+RestartSec=5
+
+# ⚠️ This one CAN be hardened, unlike the worker and the queue. It reads a KV
+# bucket and renders HTML: it spawns nothing, writes nothing, and needs no
+# home directory. The two units beside it are deliberately unhardened because
+# their whole job is to let an agent edit a checkout; this one has no such
+# excuse.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=192M
+
+[Install]
+WantedBy=multi-user.target

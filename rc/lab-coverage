@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Every guest against every per-guest policy: the coverage matrix.
+
+    lab-coverage            the matrix, then every cell that is not covered and why,
+                            then whether lab-bot would merge a standard change now
+    lab-coverage <vmid>     one guest, every column with its source and reason
+    lab-coverage --json     the whole matrix, for a script
+    lab-coverage systems    every system in docs/systems.tsv: class, stage, guests,
+                            footprint, and what is wrong with the pair (lifecycle-plan §3)
+    lab-coverage resume patch [<system>]
+                            clear an auto-merge breaker (§8.5) once you have looked
+                            at what tripped it: one system's, or with no system the
+                            lab-wide one a spike trips
+
+Runs ON the agent host through the worker pool's venv -- /usr/local/bin/lab-coverage is
+a shim `lab/agent/rc/install.sh` writes, the same as lab-jobs, because this needs
+nats-py and the lab's NATS credentials and both live with the pool.
+
+It reads LAB_KV `coverage.matrix`, which fn/coverage_watch on the workflow host recomputes on
+every patch inventory (12:15 PT daily and after each 02:30 run), and
+`coverage.enroll.last`, the proposer's last run. The one write is `resume`,
+which clears `coverage.breaker.<policy>[.<system>]`: a person deciding that the
+rollback which stopped auto-merge has been understood (docs/guest-coverage-plan.md
+§8.5; per system since lifecycle-plan phase 2). §5 is what each state means; the short version is in the legend this
+prints.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+# Run by its own path (/opt/rc-worker/lab-coverage) this is the system python3: no
+# nats-py, no NATS credentials, and it dies on `import labfn`. Hand over to the
+# shim, the one place that knows the venv and /etc/lab-rc/rc.env. The shim runs
+# the venv's interpreter, so this cannot loop.
+SHIM = "/usr/local/bin/lab-coverage"
+if sys.prefix != "/opt/rc-worker/venv":
+    if os.access(SHIM, os.X_OK):
+        os.execv(SHIM, [SHIM, *sys.argv[1:]])
+    sys.exit(f"lab-coverage: {SHIM} is missing -- run lab/agent/rc/install.sh on the agent host")
+
+sys.path.insert(0, "/opt/rc-worker")
+
+import labfn  # noqa: E402
+from labfn.coverage import COLUMNS, KV_MATRIX  # noqa: E402
+
+KV_LAST = "coverage.enroll.last"   # fn/coverage_enroll
+MERGEABLE = ("patch",)             # labfn/enroll.py MERGEABLE
+
+LEGEND = ("✓ covered · hold/report/manual/-/no-check/excluded: explicit, a person's decision · "
+          "local: only on hypervisor-01 or a branch, gone on the next deploy · missing: nobody decided · "
+          "stale: a row for a guest the node does not have · ?: source unreadable this run")
+
+
+def _age(iso: str | None) -> str:
+    if not iso:
+        return "?"
+    seconds = (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds()
+    return f"{seconds / 3600:.1f}h" if seconds >= 3600 else f"{seconds / 60:.0f}m"
+
+
+def table(matrix: dict) -> None:
+    print(f"computed {_age(matrix['computed_at'])} ago from the {matrix['inventory_at']} inventory; "
+          f"hypervisor-01 fetched main {_age(matrix.get('policy_fetched_at'))} ago"
+          + (f" -- LAST FETCH FAILED: {matrix['policy_error']}" if matrix.get("policy_error") else ""))
+    if matrix.get("systems_error"):
+        print(f"docs/systems.tsv: {matrix['systems_error']}")
+    print()
+    head = f"{'vmid':<5} {'name':<20} {'system':<15} {'stage':<9} " + " ".join(f"{c:<9}" for c in COLUMNS)
+    print(head)
+    print("-" * len(head))
+    for line, cells in matrix["grid"].items():
+        vmid, _, name = line.partition(" ")
+        row = matrix["rows"].get(vmid) or {}
+        print(f"{vmid:<5} {name[:20]:<20} {(row.get('system') or '-')[:15]:<15} {(row.get('stage') or '-')[:9]:<9} "
+              + " ".join(f"{c:<9}" for c in cells.split(" ")))
+    c = matrix["counts"]
+    print(f"\n{c['missing']} missing, {c['stale']} stale, {c['local']} local, {c['explicit']} explicit, "
+          f"{c['covered']} covered, {c['unknown']} unknown; {len(matrix.get('findings') or [])} findings")
+    if matrix["gaps"] or matrix["local"]:
+        print()
+        for g in sorted(matrix["gaps"] + matrix["local"], key=lambda g: (int(g["vmid"]), g["column"])):
+            print(f"  {g['vmid']:<5} {g['name'][:20]:<20} {g['column']:<9} {g['state']:<8} {g['reason']}")
+    findings(matrix)
+    print(f"\n{LEGEND}")
+
+
+def findings(matrix: dict) -> None:
+    """lifecycle-plan §3.5: claims, orphans and stage x footprint, then the stash backlog."""
+    if matrix.get("findings"):
+        print("\nfindings (lifecycle-plan §3.5: adopt, designate, or reap):")
+        for f in matrix["findings"]:
+            who = f"{f['vmid']:<5} {f['name'][:20]:<20}" if f["vmid"] else f"{'':<5} {'system ' + f['system']:<20}"
+            print(f"  {who} {f['kind']:<9} {f['text']}")
+    if matrix.get("backlog"):
+        print("\nretired, still on disk (the stash backlog, lifecycle phase 4):")
+        for b in matrix["backlog"]:
+            print(f"  {b['system']:<15} {' '.join(b['guests'])}")
+
+
+def systems(matrix: dict) -> int:
+    view = matrix.get("systems") or {}
+    if not view:
+        print("no systems in the matrix: docs/systems.tsv was not read" +
+              (f" ({matrix['systems_error']})" if matrix.get("systems_error") else ""))
+        return 1
+    print(f"{'system':<16} {'class':<10} {'stage':<10} {'since':<11} {'review':<11} {'footprint':<9} guests")
+    for slug, s in view.items():
+        print(f"{slug:<16} {s['class']:<10} {s['stage']:<10} {s.get('since') or '-':<11} {s.get('review') or '-':<11} "
+              f"{s['footprint']:<9} {' '.join(s['guests']) or '-'}" + (f"   <- {s['finding']}" if s.get("finding") else ""))
+    unclaimed = [f for f in matrix.get("findings") or [] if f["kind"] == "unclaimed"]
+    for f in unclaimed:
+        print(f"UNCLAIMED {f['vmid']} {f['name']}: {f['text']}")
+    return 0
+
+
+def auto_merge(last: dict | None) -> None:
+    """One line per mergeable policy: would lab-bot merge a standard change right now, and if not, why."""
+    if not last:
+        print("\nauto-merge: the proposer has not run since phase 6 was deployed")
+        return
+    print(f"\nauto-merge (as of the proposer's run {_age(last.get('at'))} ago):")
+    for policy, a in sorted((last.get("auto_merge") or {}).items()):
+        state = "ON" if not a.get("hold") else f"off -- {a['hold']}"
+        print(f"  {policy:<6} {state}; {a.get('merges_24h', '?')} merged in the last 24 h; rate {a.get('rate', '?')}, "
+              f"spike {a.get('spike', '?')}")
+        for system, b in sorted((a.get("systems_tripped") or {}).items()):
+            print(f"         off for {system} since {b['tripped_at'][:16]}Z -- {b.get('why', '?')}; "
+                  f"`lab-coverage resume {policy} {system}`")
+    for item in last.get("paused") or []:
+        print(f"  held by a pause: {item}")
+    for item in last.get("merging") or []:
+        print(f"  merge requested: {item}")
+
+
+async def resume(policy: str, system: str | None) -> int:
+    if policy not in MERGEABLE:
+        print(f"lab-bot merges only {', '.join(MERGEABLE)} rows; there is no {policy} breaker")
+        return 2
+    key = f"coverage.breaker.{policy}" + (f".{system}" if system else "")   # labfn/enroll.py breaker_key
+    where = f"{policy} breaker for {system}" if system else f"lab-wide {policy} breaker"
+    was = await labfn.kv_get(key)
+    if not (was or {}).get("tripped_at"):
+        print(f"the {where} is not tripped; nothing to do")
+        return 0
+    await labfn.kv_put(key, {"resumed_at": datetime.now(timezone.utc).isoformat(), "was": was,
+                             "by": "lab-coverage resume on the agent host"})
+    print(f"the {where} is cleared. It tripped {was['tripped_at'][:16]}Z: {was.get('why')}\n"
+          f"New standard changes are merged again from the proposer's next run; PRs opened while it was "
+          f"tripped stay with a person.")
+    return 0
+
+
+def one(matrix: dict, vmid: str) -> int:
+    row = matrix["rows"].get(vmid)
+    if row is None:
+        print(f"{vmid} is not in the matrix: not running, and no row anywhere is stale for it")
+        return 1
+    print(f"{vmid} {row['name']}: system {row.get('system') or '(unclaimed)'}, {row.get('class') or '?'}, "
+          f"stage {row.get('stage') or '?'}")
+    for col in COLUMNS:
+        cell = row["cells"][col]
+        shown = cell["value"] or cell["state"]
+        print(f"  {col:<9} {shown:<9} {cell['source']:<18} {cell['reason']}")
+    return 0
+
+
+async def main(argv: list[str]) -> int:
+    args = [a for a in argv if not a.startswith("-")]
+    if args[:1] == ["resume"]:
+        rc = await resume(args[1] if len(args) > 1 else "patch", args[2] if len(args) > 2 else None)
+        await labfn.close_nats()
+        return rc
+    matrix = await labfn.kv_get(KV_MATRIX)
+    last = await labfn.kv_get(KV_LAST)
+    await labfn.close_nats()
+    if not matrix:
+        print("no coverage matrix in LAB_KV yet -- fn/coverage_watch writes it on each patch inventory")
+        return 1
+    if "--json" in argv:
+        print(json.dumps(matrix, indent=1, ensure_ascii=False))
+        return 0
+    if args[:1] == ["systems"]:
+        return systems(matrix)
+    if args:
+        return one(matrix, args[0])
+    table(matrix)
+    auto_merge(last)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main(sys.argv[1:])))

@@ -1,0 +1,45 @@
+[Unit]
+Description=Drain the agent task queue
+Documentation=file:///root/src/workspace-repo/lab/agent/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=agent
+Group=agent
+
+# Claude Code refuses --dangerously-skip-permissions when euid is 0 and will
+# not be talked out of it, so the queue could not run as root even if we wanted
+# it to. We don't: the container is the isolation boundary (see the note at the
+# bottom of this file), and nothing the agent does needs uid 0 inside it.
+#
+# The interactive half runs as the same user -- `lab-claude` su's to it -- so
+# there is one ~/.claude, one OAuth login, and one checkout rather than a root
+# set and an agent set that drift apart.
+
+# flock needs somewhere writable that is not shared with the tasks themselves.
+RuntimeDirectory=agent
+RuntimeDirectoryMode=0700
+
+ExecStart=/usr/local/lib/agent/agent-runner
+
+# No TimeoutStartSec. The per-job timeout lives in the runner, which knows
+# which job it is on and can report the timeout to the phone; a unit-level
+# timeout would kill the drain mid-job and tell nobody.
+TimeoutStartSec=infinity
+
+# An agent run is long and mostly waiting on the network. Nice it down so a
+# runaway build inside a task does not make the box unpleasant to ssh into,
+# which is the one thing this container has to stay good at.
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+
+# Deliberately NOT hardened. ProtectSystem/PrivateTmp/ReadOnlyPaths are the
+# right instinct for a service and the wrong one here: the entire job is to let
+# an agent edit a checkout, install toolchains and run builds. The isolation
+# boundary for this box is the container, not the unit -- see README.md.
+
+[Install]
+WantedBy=multi-user.target

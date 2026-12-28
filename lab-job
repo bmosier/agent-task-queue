@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+#
+# Submit a long-running agent job. Runs anywhere that can reach hook.example.internal --
+# the workstation, hypervisor-01, the agent host, a phone on the tailnet.
+#
+#   lab-job "re-verify registry.tsv against the live hosts"
+#   lab-job -w job-smoke "prove the plumbing works"
+#   lab-job -m opus -e max "rewrite the ingress auth"   # model and effort
+#   lab-job list                    queued, running and recent, from the ledger
+#   lab-job status <id>             one job's authoritative record
+#   lab-job log <id>                the rendered transcript
+#
+# -m/--model   opus, sonnet, fable, or a full model name. Default: job-policy.tsv
+# -e/--effort  low, medium, high, xhigh, max.           Default: job-policy.tsv
+#
+# This does NOT create anything. It publishes one event and returns; `job_admit`
+# on the agent host reads docs/job-policy.tsv, decides whether there is room, and either
+# cuts a worktree and launches, or queues it with a deadline, or refuses. That
+# split is the point, and it is the same one `lab-rc` makes: submitting is cheap
+# and safe from anywhere, and the thing that can spend quota lives on one host
+# with a budget in front of it.
+#
+# ⚠️ --model OVERRIDES THE ROW; --timeout DOES NOT EXIST. That asymmetry is the
+# rule rc-policy.tsv settled on 2026-09-20 and job-policy.tsv follows: `model` is
+# a DEFAULT, so a submission may override it for one job, while the BUDGETS --
+# max_concurrent, max_per_day, timeout_s -- are ceilings, and a submission that
+# could raise its own ceiling is not a ceiling. Want a shorter run? Submit to a
+# workspace whose row says so: `-w job-smoke` is haiku with a 10-minute ceiling.
+#
+# `--effort` works the same way and for the same reason: `agent-runner` turns
+# the job file's `effort` into `--effort`, so there is an executor to honour it.
+# It was refused here until main merged on 2026-09-20, because accepting a flag
+# the executor drops in silence is worse than not having one.
+#
+# ⚠️ EXITS NON-ZERO IF THE SUBMISSION DID NOT LAND, unlike lab/lab-publish which
+# always exits 0. Telemetry must never break the thing it reports on; a REQUEST
+# that silently did not happen is useless, because you would go away believing
+# work was running. Same rule, same reason, as lab-rc.
+
+set -euo pipefail
+
+INGRESS="${LAB_INGRESS:-https://hook.example.internal}"
+WORKSPACE="${LAB_JOB_WORKSPACE:-workspace-repo}"
+MODEL="${LAB_JOB_MODEL:-}"
+EFFORT="${LAB_JOB_EFFORT:-}"
+
+# Kept in step with labfn/rc.py's EFFORTS, which is canonical. A bash client and
+# a Python worker cannot share a constant, so this duplicate is deliberate --
+# marked at both ends, and in lab-rc, so a future level gets added to all three.
+EFFORTS="low medium high xhigh max"
+AGENT_HOST="${AGENT_HOST:-agent.example.internal}"
+QUEUE="${AGENT_QUEUE:-/var/lib/agent/queue}"
+VERIFY_SECONDS="${LAB_JOB_VERIFY:-20}"
+
+# 2,14p covers the synopsis AND the two option lines. Adding an option means
+# moving this number -- lab-rc has the same shape and the same hazard, and the
+# symptom is a flag that exists but is missing from --help.
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+die() { printf 'lab-job: %s\n' "$*" >&2; exit 1; }
+
+# The bearer and the key, found exactly the way `lab-rc` finds them. Copied
+# rather than sourced because these are single-file clients that get installed
+# onto PATH one at a time, onto three different machines -- a shared library
+# would be a fourth thing to keep in step. If you change one, change both.
+find_token() {
+  local c t r repos=() files=()
+  [ -n "${LAB_PUBLISH_REPO:-}" ] && repos+=("$LAB_PUBLISH_REPO")
+  r=$(git rev-parse --show-toplevel 2>/dev/null) || r=""
+  [ -n "$r" ] && repos+=("$r")
+  r=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd) || r=""
+  [ -n "$r" ] && repos+=("$r")
+
+  files=("${LAB_EVENTS_CONF:-}" "$HOME/.lab-events.conf" /etc/agent/agent.conf
+         /etc/lab-rc/rc.env /etc/lab-events.conf)
+  for r in ${repos[@]+"${repos[@]}"}; do files+=("$r/functions/compose/.env"); done
+
+  for c in "${files[@]}"; do
+    [ -n "$c" ] && [ -r "$c" ] || continue
+    t=$(grep -E '^INGRESS_TOKEN=' "$c" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'"'" )
+    if [ -n "$t" ] && [ "$t" != "CHANGE_ME" ]; then printf '%s' "$t"; return 0; fi
+  done
+  return 1
+}
+
+find_key() {
+  local c
+  for c in "${AGENT_KEY:-}" "$HOME/.ssh/id_ed25519" \
+           /home/operator/.ssh/id_ed25519 /root/.ssh/id_ed25519; do
+    [ -n "$c" ] && [ -r "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# Read-only queries run on the agent host. Local when the queue is already here, ssh
+# otherwise -- the same split lab-task makes, and for the same reason: this has
+# to work from a phone with nothing installed but an ssh client.
+#
+# NOT `ssh agent@119`: nothing is authorized for that user, because the agent
+# key is 119's own outbound identity and not a way in. Root, then drop with
+# runuser -- `sudo` is not installed on the agent host (lab/agent/rc/README.md).
+on_agent() {
+  if [ -d "$QUEUE" ]; then
+    bash -lc "$1"
+  else
+    local key
+    key=$(find_key) || die "no usable ssh key. Looked at \$AGENT_KEY, ~/.ssh/id_ed25519, /home/operator/.ssh/id_ed25519 and /root/.ssh/id_ed25519"
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+      -i "$key" "root@${AGENT_HOST}" "runuser -u agent -- bash -lc $(printf '%q' "$1")"
+  fi
+}
+
+case "${1:-}" in
+  -h|--help|"") usage 0 ;;
+  list)          on_agent 'lab-jobs'; exit 0 ;;
+  status)        [ $# -ge 2 ] || die "status needs an id"
+                 on_agent "lab-jobs $(printf '%q' "$2")"; exit 0 ;;
+  log)           [ $# -ge 2 ] || die "log needs an id"
+                 # The transcript is written by agent-runner, which is the same
+                 # executor for both tiers -- so a job-tier id has a .log in the
+                 # same place a legacy queue id does, and `lab-task log <id>`
+                 # works on it too.
+                 on_agent "cat ${QUEUE}/done/$(printf '%q' "$2").log 2>/dev/null || echo 'no transcript yet -- still queued or running?'"
+                 exit 0 ;;
+esac
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w|--workspace) WORKSPACE="${2:?-w needs a value}"; shift 2 ;;
+    -m|--model) MODEL="${2:?-m needs a value}"; shift 2 ;;
+    -e|--effort)
+      EFFORT="${2:?-e needs a value}"; shift 2
+      # Validated before publishing, not after: the round trip is slow, and a
+      # typo caught here costs nothing while a typo caught in agent-runner
+      # costs an event, a Hatchet run, a worktree and a job that dies on a
+      # flag claude rejects. Same list as labfn/rc.py's EFFORTS and lab-rc's;
+      # canonical there.
+      case " ${EFFORTS} " in
+        *" ${EFFORT} "*) ;;
+        *) die "effort '${EFFORT}' is not one of: ${EFFORTS}" ;;
+      esac ;;
+    -h|--help) usage 0 ;;
+    --timeout)
+      die "there is no --timeout. timeout_s is a BUDGET, not a default, and a submission that could raise its own ceiling is not a ceiling. Pick a workspace whose row says what you want (-w job-smoke is a 10-minute ceiling), or edit docs/job-policy.tsv -- it is read at runtime." ;;
+    --) shift; break ;;
+    -*) echo "unknown option $1" >&2; usage 1 ;;
+    *) break ;;
+  esac
+done
+
+PROMPT="${*:-}"
+[ -n "$PROMPT" ] || die "say what the job should do -- the prompt is the whole submission"
+
+TOKEN=$(find_token) || {
+  echo "lab-job: no INGRESS_TOKEN found. Looked in \$LAB_EVENTS_CONF, ~/.lab-events.conf," >&2
+  echo "         /etc/agent/agent.conf, /etc/lab-rc/rc.env and functions/compose/.env" >&2
+  exit 1; }
+
+# Sortable, unique, and SAFE IN FIVE PLACES. This id becomes a NATS subject
+# token, a path segment, a systemd unit name, a git branch and a CEL string
+# literal, and labfn/jobs.py:_ID_OK is the check that says so. No dots: a dotted
+# id publishes to a five-token subject that `lab.job.*.*` cannot match, so the
+# submission is accepted and the job silently never runs.
+ID="$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N2 -tx1 /dev/urandom | tr -d ' \n')"
+
+payload=$(ID="$ID" WORKSPACE="$WORKSPACE" PROMPT="$PROMPT" MODEL="$MODEL" \
+          EFFORT="$EFFORT" python3 -c '
+import json, os, socket, getpass
+print(json.dumps({
+    "job_id": os.environ["ID"],
+    "workspace": os.environ["WORKSPACE"],
+    "prompt": os.environ["PROMPT"],
+    "submitted_by": f"{getpass.getuser()}@{socket.gethostname()}",
+    "source": "lab-job",
+    # Omitted entirely when unset, so job_admit falls through to the policy
+    # row rather than overlaying an empty string onto it.
+    **({"model": os.environ["MODEL"]} if os.environ.get("MODEL") else {}),
+    **({"effort": os.environ["EFFORT"]} if os.environ.get("EFFORT") else {}),
+}))')
+
+if ! curl -fsS --max-time 10 -o /dev/null \
+    -X POST "${INGRESS}/publish/lab.job.${ID}.submitted" \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H 'Content-Type: application/json' \
+    -d "$payload"; then
+  die "the ingress did not accept the submission -- nothing was queued"
+fi
+
+echo "submitted  ${ID}"
+echo "workspace  ${WORKSPACE}"
+echo "model      ${MODEL:-<policy default>}"
+echo "effort     ${EFFORT:-<policy default>}"
+echo
+
+# --- and now the part that matters ---------------------------------------
+#
+# ⚠️ A 202 FROM THE INGRESS MEANS THE EVENT IS ON THE SPINE. IT DOES NOT MEAN
+# ANYTHING RAN. That distinction cost a whole verification job on 2026-09-20,
+# which reported "the ingress accepted the submission with a 202, but nothing in
+# the chain past the ingress ever picked the job up". The reason is one missing
+# route: `lab.job.*.*` lives in functions/bridge.py, the bridge runs out of the
+# the workflow host image, and until that image is rebuilt the event is stored and
+# triggers nothing (docs/agent-jobs-plan.md §13 item 8).
+#
+# So this waits for a LEDGER ROW, which only `job_admit` can write. Silence here
+# is the single most useful diagnostic this tier has, and a front door that
+# printed "submitted" and exited would hide it.
+if ! command -v ssh >/dev/null && [ ! -d "$QUEUE" ]; then
+  echo "note  cannot verify from here (no ssh); check with: lab-job status ${ID}"
+  exit 0
+fi
+
+printf 'waiting for job_admit to record it '
+for _ in $(seq 1 "$VERIFY_SECONDS"); do
+  if out=$(on_agent "lab-jobs $(printf '%q' "$ID")" 2>/dev/null) \
+     && ! printf '%s' "$out" | grep -q 'no ledger entry'; then
+    echo
+    printf '%s\n' "$out"
+    exit 0
+  fi
+  printf '.'
+  sleep 1
+done
+
+echo
+cat >&2 <<EOF
+lab-job: ACCEPTED BUT NOT ADMITTED. The ingress took the event and ${VERIFY_SECONDS}s later
+         nothing on the agent host had recorded it, so no worktree was cut and nothing is
+         running. Do not assume it will start later.
+
+The first suspect, and the one that has actually been wrong:
+
+    ssh root@functions.example.internal 'docker exec fn-bridge grep -c "lab\.job" /app/bridge.py'
+
+If that answers 0, the bridge image predates the lab.job route and NO job
+submission can reach Hatchet (docs/agent-jobs-plan.md §13 item 8). The fix is a
+117 image rebuild, not anything on the agent host.
+
+Then check, in order:
+    systemctl status agent-rc-worker          # on the agent host
+    journalctl -u agent-rc-worker -n 50       # on the agent host
+    lab-jobs                                # is the ledger reachable at all
+EOF
+exit 1

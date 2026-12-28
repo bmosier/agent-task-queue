@@ -1,0 +1,35 @@
+[Unit]
+Description=Tailnet submit form for the agent queue
+Documentation=file:///home/agent/src/workspace/lab/agent/README.md
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent
+Group=agent
+ExecStart=/usr/bin/python3 /usr/local/lib/agent/agent-submit.py
+Restart=on-failure
+RestartSec=5
+
+# Unlike agent-queue.service, this one IS hardened. It is a network listener
+# whose whole job is parsing input from outside the process, and nothing it
+# does needs to write anywhere except the queue -- so the exception the runner
+# earns (it exists to let an agent edit a checkout) does not apply here.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/agent/queue
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

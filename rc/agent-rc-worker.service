@@ -1,0 +1,113 @@
+# The lab-rc Hatchet worker pool. lab/agent/rc/README.md.
+#
+# A SECOND pool, separate from the one on the workflow host and unable to run its
+# workflows: a Hatchet task is only assigned to workers that registered it, and
+# rc_worker.py registers rc_provision / rc_approval_watch while worker.py does
+# not mention them.
+
+[Unit]
+Description=lab-rc: Hatchet worker pool for Remote Control session provisioning
+Documentation=file:///opt/rc-worker/README.md
+After=network-online.target
+Wants=network-online.target
+# Long enough to ride out a the workflow host restart without systemd giving up on the worker.
+# ⚠️ THIS BELONGS IN [Unit], NOT [Service]. It sat in [Service] until 2026-09-20,
+# where systemd ignores it and says so on every daemon-reload:
+#   Unknown key 'StartLimitIntervalSec' in section [Service], ignoring.
+# The rate limit was therefore the default the whole time -- five starts in ten
+# seconds and then the unit stays dead, which is precisely the case Restart=always
+# below was chosen to avoid.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# The SAME unprivileged user the agent queue runs as. Claude Code refuses
+# --dangerously-skip-permissions when euid is 0, which forced that choice for
+# the queue; here it is right for its own reason -- this spawns sessions that
+# can edit a checkout, and the container is the blast radius, not root.
+User=agent
+Group=agent
+WorkingDirectory=/opt/rc-worker
+# Holds a Hatchet token, the ingress bearer, the `rc` NATS password and the
+# Pushover pair. It does NOT hold a PVE or PBS token, and install.sh will not
+# write one -- see the README's answer to lab/agent/README.md's "Why not
+# Hatchet".
+EnvironmentFile=/etc/lab-rc/rc.env
+# ⚠️ WITHOUT THIS, EVERY POLICY READ FAILS TLS VERIFICATION.
+#
+# labfn/repo.py fetches rc-policy.tsv from https://git.example.internal, which Caddy
+# serves with the lab's internal CA. 119 trusts that CA in its system store, and
+# so does the the workflow host image (images/lab-base/Dockerfile installs caddy-root.crt and
+# runs update-ca-certificates, with a build-time check that it took). None of
+# that reaches httpx, which verifies against **certifi's** bundle and never
+# consults the system store -- so the build-time guard passes while the thing it
+# guards is broken:
+#
+#   httpx.ConnectError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify
+#   failed: unable to get local issuer certificate
+#
+# Pointing SSL_CERT_FILE at the system bundle is what makes httpx use it. Found
+# on 2026-09-20 by the first request that ever reached rc_provision.
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ExecStart=/opt/rc-worker/venv/bin/python rc_worker.py
+
+# The engine is on another guest. A worker that cannot reach it should keep
+# trying rather than exit and leave provisioning silently dead -- the same
+# reasoning labfn/nats.py's max_reconnect_attempts=-1 uses.
+Restart=always
+RestartSec=10
+
+# ⚠️ WITHOUT THIS, RESTARTING THIS UNIT KILLS EVERY REMOTE CONTROL SESSION IT
+# EVER PROVISIONED -- including the one you are reading this from.
+#
+# Found live on 2026-09-20: `claude --remote-control --background` is spawned by
+# this worker, so it inherits this unit's cgroup and stays there even after it
+# reparents to pid 1. `ps` shows PPID 1 and hides it completely; only
+# /proc/<pid>/cgroup tells the truth. systemd's default KillMode=control-group
+# then SIGTERMs the whole cgroup on stop, so `deploy.sh` -- which restarts this
+# unit every time -- was quietly ending every live session on the phone. It
+# looked like sessions dying on their own.
+#
+# KillMode=process stops the main Python process only and leaves the sessions
+# alone, which is the whole point of them: a session is meant to outlive the
+# thing that started it.
+#
+# The structurally better fix is for labfn/rc.py to spawn through
+# `systemd-run --user --scope`, so each session gets its own cgroup under the
+# agent user manager the way a JOB already does (labfn/jobs.py). That is a
+# bigger change to the spawn path and wants its own test; this line stops the
+# bleeding and is correct on its own terms.
+KillMode=process
+
+# ⚠️ AND KillMode=process IS NOT ENOUGH ON ITS OWN. Proven by the 2026-09-20
+# deploy, which restarted this unit with the line above already in effect:
+# the session's PROCESSES survived exactly as intended, and the session still
+# broke, because the `PrivateTmp=true` under it gives this unit a private /tmp and
+# systemd replaces it on restart. Anything inherited into this cgroup keeps
+# file descriptors into a /tmp that no longer matches the one new processes
+# see, and Claude Code -- which keeps its daemon sockets and per-session state
+# there -- came apart on the next shell it tried to open.
+#
+# So the two settings have to be reasoned about together: a session that
+# outlives a restart must not share EITHER the cgroup or the tmp namespace.
+# That is the same conclusion as the note above, arrived at from the other
+# direction, and it is why the systemd-run --user --scope fix is the real one
+# rather than a tidy-up. Until it lands, treat "restart agent-rc-worker" as an
+# operation that ends every live RC session, and do it deliberately.
+PrivateTmp=true
+
+# It runs `claude`, which writes ~agent/.claude and ~agent/.claude.json.
+# ProtectHome would break exactly that, so it is deliberately not set.
+# PrivateTmp is set above, with the restart caveat it needs beside it.
+NoNewPrivileges=true
+
+# ⚠️ THIS UNIT IS INCOMPLETE ON ITS OWN. install.sh writes a drop-in,
+# agent-rc-worker.service.d/10-claude-bin.conf, carrying four host facts this file
+# cannot know: the absolute path to `claude`, and -- since 2026-09-20 --
+# XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS for the `agent` user's systemd
+# manager. A system unit with User=agent inherits neither, so without them
+# `systemd-run --user` in labfn/jobs.py cannot find the bus and NO JOB STARTS.
+# If jobs fail to launch, read that drop-in before reading anything else.
+
+[Install]
+WantedBy=multi-user.target

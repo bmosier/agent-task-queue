@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""What the job tier is doing: queued, running, and recently finished.
+
+    lab-jobs              queued first, then running, then the 15 newest finished
+    lab-jobs --json       the same, for a script
+    lab-jobs <id>         everything known about one job
+
+Runs ON the agent host, as root, through the worker pool's venv -- /usr/local/bin/lab-jobs
+is a shim `lab/agent/rc/install.sh` writes, because this needs `nats-py` and the
+lab's NATS credentials and both live with the pool.
+
+## Why this exists, and what replaces it
+
+docs/agent-jobs-plan.md §10 gives the job tier a page at `jobs.example.internal` that
+reads this same ledger. That page is not built. This is the stopgap that makes
+"a queued job is visible" a fact rather than a promise, and it deliberately has
+no ambition beyond that -- when the page exists, this stays as the thing you
+run when Caddy is the broken component, which is the same argument that keeps
+`agent-queue.path` installed (plan §12).
+
+⚠️ **The index is best effort; the per-job key is authoritative.** `job.index`
+is one LAB_KV key rewritten on every state change, because LAB_KV has no prefix
+scan and a reader that cannot enumerate has nothing to show. Two writes landing
+in the same millisecond can cost one row. So a job missing from this listing
+means THE INDEX IS BEHIND, never that the job does not exist -- ask for it by
+id, which reads `job.<id>` directly and cannot be raced.
+
+This reads and never writes. It cannot start, stop or cancel anything; the
+budgets in docs/job-policy.tsv are the only thing that admits a job, and
+`systemctl --user stop lab-job-<id>` is the only thing that ends one early.
+
+**A usage limit in effect is printed first**, above the queue, because it is
+the answer to "why has nothing started". It comes from the marker agent-runner
+writes (`/var/lib/agent/queue/limit.json`), not from the ledger. Deleting that
+file is how a person releases held jobs before the reset, and this command
+still will not do it for you.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from datetime import datetime, timezone
+
+# Run by its own path (/opt/rc-worker/lab-jobs) this is the system python3: no
+# nats-py, no NATS credentials, and it dies on `import labfn`. Hand over to the
+# shim, the one place that knows the venv and /etc/lab-rc/rc.env. The shim runs
+# the venv's interpreter, so this cannot loop.
+SHIM = "/usr/local/bin/lab-jobs"
+if sys.prefix != "/opt/rc-worker/venv":
+    if os.access(SHIM, os.X_OK):
+        os.execv(SHIM, [SHIM, *sys.argv[1:]])
+    sys.exit(f"lab-jobs: {SHIM} is missing -- run lab/agent/rc/install.sh on the agent host")
+
+sys.path.insert(0, "/opt/rc-worker")
+
+import labfn  # noqa: E402
+from labfn import jobs  # noqa: E402
+from workflows.job_admit import INDEX_KEY, ledger_key, limit_why  # noqa: E402
+
+# Queued first: it is the only state where somebody might be waiting on an
+# answer this command can give. Then running, then what just happened.
+LIVE = {"queued", "admitted"}
+RECENT = 15
+
+
+def _age(iso: str) -> str:
+    try:
+        when = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return "?"
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    seconds = (datetime.now(timezone.utc) - when).total_seconds()
+    past = seconds >= 0
+    seconds = abs(seconds)
+    if seconds < 90:
+        text = f"{int(seconds)}s"
+    elif seconds < 5400:
+        text = f"{int(seconds // 60)}m"
+    else:
+        text = f"{seconds / 3600:.1f}h"
+    return f"{text} ago" if past else f"in {text}"
+
+
+def _ahead(iso) -> bool:
+    try:
+        when = datetime.fromisoformat(str(iso or ""))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when > datetime.now(timezone.utc)
+
+
+def _line(row: dict) -> str:
+    state = (row.get("state") or "?").upper()
+    extra = ""
+    if row.get("state") == "queued" and _ahead(row.get("limited_until")):
+        # Held for a usage limit: the reset is the deadline that matters, and
+        # "expires in 4h" on a job that will start in 4h would read backwards.
+        # Only while it is ahead -- once it passes, the job is waiting on a
+        # slot again and its deadline is the one to show.
+        extra = f"  held, starts {_age(row['limited_until'])}"
+    elif row.get("state") == "queued" and row.get("expires_at"):
+        # The deadline is the whole point of showing a queued job: "waiting" and
+        # "waiting, and will give up in four minutes" are different answers.
+        extra = f"  expires {_age(row['expires_at'])}"
+    elif row.get("state") == "limited" and row.get("resets_at"):
+        extra = f"  resets {_age(row['resets_at'])}"
+    elif row.get("at"):
+        extra = f"  {_age(row['at'])}"
+    prompt = str(row.get("prompt") or "").replace("\n", " ")[:56]
+    return (f"  {row.get('job_id', '?'):<26} {state:<10}"
+            f" {str(row.get('workspace') or '-'):<12}{extra}  {prompt}")
+
+
+async def one(job_id: str) -> int:
+    record = await labfn.kv_get(ledger_key(job_id))
+    if record is None:
+        print(f"no ledger entry for {job_id}.", file=sys.stderr)
+        print(f"It may have aged out -- LAB_KV has a 30-day TTL. Transcript:\n"
+              f"  lab-task log {job_id}", file=sys.stderr)
+        return 1
+    print(json.dumps(record, indent=2, sort_keys=True))
+    return 0
+
+
+async def listing(as_json: bool) -> int:
+    index = await labfn.kv_get(INDEX_KEY, {}) or {}
+    rows = list(index.get("jobs") or [])
+    limit = jobs.read_limit()
+    until = jobs.limit_until(limit)
+    if as_json:
+        print(json.dumps({"updated": index.get("updated"), "jobs": rows,
+                          "limit": (limit | {"holds_until": until.isoformat()})
+                                   if until else None}, indent=2))
+        return 0
+
+    if until:
+        print(f"LIMIT  {limit_why(until, limit)} -- {_age(until.isoformat())}.")
+        print(f"       Nothing starts before then. To release early: rm {jobs.limit_path()}")
+        print()
+    if not rows:
+        print("no jobs in the index. Either none has run, or LAB_KV was cleared.")
+        return 0
+
+    # `at` is when the job last changed state; every ledger write rewrites it.
+    # Queued and running read oldest first: the head of the queue, the longest
+    # run. RECENT reads newest first and is NOT grouped by state -- grouped,
+    # the cut at RECENT rows fell inside whichever state sorted first, and on
+    # 2026-10-12 it showed fifteen job-smoke runs from 09-21 and hid that
+    # day's two failed jobs. The STATE column already says which is which.
+    rows.sort(key=lambda r: r.get("at") or "")
+    live = [r for r in rows if r.get("state") in LIVE]
+    done = [r for r in reversed(rows) if r.get("state") not in LIVE]
+
+    queued = [r for r in live if r.get("state") == "queued"]
+    print(f"QUEUED ({len(queued)})" if queued else "QUEUED (none)")
+    for row in queued:
+        print(_line(row))
+
+    running = [r for r in live if r.get("state") == "admitted"]
+    print(f"RUNNING ({len(running)})" if running else "RUNNING (none)")
+    for row in running:
+        print(_line(row))
+    if running:
+        print("  (state is the ledger's view. The box's own view: "
+              "runuser -u agent -- systemctl --user list-units 'lab-job-*.service')")
+
+    print("RECENT (newest first)" if done else "RECENT (none)")
+    for row in done[:RECENT]:
+        print(_line(row))
+
+    print(f"\nindex updated {_age(str(index.get('updated') or ''))}"
+          f" -- best effort; ask by id for the authoritative record")
+    return 0
+
+
+async def main() -> int:
+    args = [a for a in sys.argv[1:] if a not in ("--json", "-j")]
+    as_json = len(args) != len(sys.argv[1:])
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.split("## Why")[0].strip())
+        return 0
+    try:
+        if args:
+            return await one(args[0])
+        return await listing(as_json)
+    finally:
+        await labfn.close_nats()
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

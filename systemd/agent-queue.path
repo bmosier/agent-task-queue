@@ -1,0 +1,17 @@
+[Unit]
+Description=Watch the agent task inbox
+Documentation=file:///root/src/workspace-repo/lab/agent/README.md
+
+[Path]
+# Glob, not PathExists on the directory: lab-task writes each job to a dotfile
+# and renames it into place, so this fires on a complete job and never on a
+# half-written one.
+PathExistsGlob=/var/lib/agent/queue/inbox/*.job
+
+# systemd will not re-trigger while agent-queue.service is active, and
+# re-checks the condition when it exits. That is exactly the semantics we want
+# -- drain, then look again -- and is why the runner does not need its own
+# polling loop.
+
+[Install]
+WantedBy=multi-user.target

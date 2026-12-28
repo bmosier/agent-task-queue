@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+#
+# Request a Claude Code Remote Control session. Runs anywhere that can reach
+# hook.example.internal -- the workstation, hypervisor-01, the agent host, a phone on the tailnet.
+#
+#   lab-rc "look at the drift findings"              # workspace: workspace-repo
+#   lab-rc -w scratch "quick question about NATS"
+#   lab-rc -m opus -e max "rewrite the ingress auth"  # model and effort
+#   lab-rc list                                      # live sessions, from Hatchet's view
+#
+# -m/--model   opus, sonnet, fable, or a full model name. Default: rc-policy.tsv
+# -e/--effort  low, medium, high, xhigh, max.          Default: rc-policy.tsv
+#
+# This does NOT create anything. It publishes one event and returns; the
+# `lab-rc` worker pool on the agent host decides whether to provision, and the session --
+# if it happens -- arrives on the phone by itself. That split is the point:
+# requesting is cheap and safe from anywhere, and the thing that can spend
+# quota lives on one host with a budget in front of it.
+#
+# ⚠️ ALWAYS EXITS 0 ON A PUBLISH FAILURE? No -- and that is the opposite of
+# lab/lab-publish's rule, deliberately. Telemetry must never break the thing it
+# reports on, so lab-publish swallows everything. A REQUEST that silently did
+# not happen is useless: you would stand there waiting for a session nobody
+# asked for. So this reports failure loudly and exits non-zero.
+
+set -euo pipefail
+
+INGRESS="${LAB_INGRESS:-https://hook.example.internal}"
+WORKSPACE="${LAB_RC_WORKSPACE:-workspace-repo}"
+MODEL="${LAB_RC_MODEL:-}"
+EFFORT="${LAB_RC_EFFORT:-}"
+
+# Kept in step with labfn/rc.py's EFFORTS, which is canonical. A bash client and
+# a Python worker cannot share a constant, so this duplicate is deliberate --
+# marked at both ends so a future level gets added to both.
+EFFORTS="low medium high xhigh max"
+
+usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# The bearer, in the same order lab/lab-publish looks for it, plus 119's own
+# agent.conf -- so this works unchanged on the workstation and on the agent box.
+#
+# ⚠️ THE REPO FALLBACK NEEDS THREE WAYS TO FIND THE REPO, and the script-relative
+# one is the least reliable of them. `dirname $BASH_SOURCE/../..` is the checkout
+# only while this file is being run from inside it as `./lab/agent/lab-rc`. The
+# moment it is installed onto PATH -- which deploy.sh now does -- `~/.local/bin`
+# resolves to `$HOME/functions/compose/.env`, which does not exist, and the
+# lookup falls through to "no INGRESS_TOKEN found" on the one machine that
+# definitely has the token. That is exactly how the first real `lab-rc` failed.
+# So: an explicit override, then the checkout we are standing in, then the
+# script's own neighbourhood.
+find_token() {
+  local c t r repos=() files=()
+  [ -n "${LAB_PUBLISH_REPO:-}" ] && repos+=("$LAB_PUBLISH_REPO")
+  r=$(git rev-parse --show-toplevel 2>/dev/null) || r=""
+  [ -n "$r" ] && repos+=("$r")
+  r=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." 2>/dev/null && pwd) || r=""
+  [ -n "$r" ] && repos+=("$r")
+
+  files=("${LAB_EVENTS_CONF:-}" "$HOME/.lab-events.conf" /etc/agent/agent.conf
+         /etc/lab-rc/rc.env /etc/lab-events.conf)
+  for r in ${repos[@]+"${repos[@]}"}; do files+=("$r/functions/compose/.env"); done
+
+  for c in "${files[@]}"; do
+    [ -n "$c" ] && [ -r "$c" ] || continue
+    t=$(grep -E '^INGRESS_TOKEN=' "$c" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '"'"'" )
+    if [ -n "$t" ] && [ "$t" != "CHANGE_ME" ]; then printf '%s' "$t"; return 0; fi
+  done
+  return 1
+}
+
+# The key to reach 119 with, searched rather than assumed.
+#
+# ⚠️ `$HOME/.ssh/id_ed25519` IS NOT ENOUGH. On hypervisor-01 the key lives in
+# **operator's** home, not root's -- `/home/operator/.ssh/id_ed25519`, 0600 operator --
+# and CLAUDE.md's own advice is to ssh in as root to avoid the sudo password. So
+# the common case is running as root with $HOME=/root and the key one directory
+# over, which produced "Identity file not accessible" and looked like the key not
+# being on the box at all. Root can read it; prefer your own if you have one.
+find_key() {
+  local c
+  for c in "${AGENT_KEY:-}" "$HOME/.ssh/id_ed25519" \
+           /home/operator/.ssh/id_ed25519 /root/.ssh/id_ed25519; do
+    [ -n "$c" ] && [ -r "$c" ] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+case "${1:-}" in
+  -h|--help|"") usage 0 ;;
+  list)
+    # No dedicated endpoint and no token needed: the box's own view is
+    # authoritative, so this just asks it. Local when we are already on the agent host.
+    #
+    # ⚠️ NOT `ssh agent@119`. Nothing is authorized for that user -- the agent
+    # key is 119's own outbound identity, not a way in. The workstation holds
+    # id_ed25519, which is root, so this goes in as root and drops to agent.
+    # `sudo` is not installed on the agent host; runuser is (lab/agent/rc/README.md).
+    #
+    # Local when we are already on the agent host, ssh otherwise -- from the workstation and
+    # from hypervisor-01 alike, both of which have the key (see find_key). `bash -lc`
+    # is not decoration: claude lives in ~agent/.local/bin and `runuser -u agent
+    # --` does not run a login shell, so a bare `claude` is not on PATH and the
+    # failure reads as a missing install rather than a missing PATH.
+    #
+    # NOT `ssh agent@119`: nothing is authorized for that user, because the agent
+    # key is 119's own outbound identity and not a way in. Root, then drop.
+    if [ -d /var/lib/agent/queue ]; then
+      claude agents --json
+    else
+      key=$(find_key) || {
+        echo "error  no usable ssh key. Looked at \$AGENT_KEY, ~/.ssh/id_ed25519," >&2
+        echo "       /home/operator/.ssh/id_ed25519 and /root/.ssh/id_ed25519" >&2
+        exit 1; }
+      # accept-new, not `no`: trust on first use, then pinned. Neither root's nor
+      # operator's known_hosts on hypervisor-01 has the agent host, so a first run fails without it.
+      # lab/claude-desktop/deploy.sh does something stronger -- it reads a new
+      # guest's host key through hypervisor-01 and pins it, so the first use travels
+      # an already-authenticated channel. Worth copying here if this ever reaches
+      # a host whose key is not already known to somebody; accept-new matches
+      # lab/media-aux/vault.sh and is the level this read-only call is worth.
+      ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+        -i "$key" "root@${AGENT_HOST:-agent.example.internal}" \
+        "runuser -u agent -- bash -lc 'claude agents --json'" \
+        || { echo "error  cannot reach the agent host; run 'claude agents' there" >&2; exit 1; }
+    fi
+    exit 0 ;;
+esac
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -w|--workspace) WORKSPACE="${2:?-w needs a value}"; shift 2 ;;
+    -m|--model) MODEL="${2:?-m needs a value}"; shift 2 ;;
+    -e|--effort)
+      EFFORT="${2:?-e needs a value}"; shift 2
+      # Validated here as well as in the worker, because the round trip is slow:
+      # a typo caught now costs nothing, and a typo caught in rc_provision costs
+      # an event, a Hatchet run and a notification that says "spawn exited 2".
+      case " ${EFFORTS} " in
+        *" ${EFFORT} "*) ;;
+        *) echo "error  effort '${EFFORT}' is not one of: ${EFFORTS}" >&2; exit 1 ;;
+      esac ;;
+    -h|--help) usage 0 ;;
+    --) shift; break ;;
+    -*) echo "unknown option $1" >&2; usage 1 ;;
+    *) break ;;
+  esac
+done
+
+REASON="${*:-}"
+[ -n "$REASON" ] || { echo "error  say what the session is for -- it goes in the notification" >&2; exit 1; }
+
+TOKEN=$(find_token) || {
+  echo "error  no INGRESS_TOKEN found. Looked in \$LAB_EVENTS_CONF, ~/.lab-events.conf," >&2
+  echo "       /etc/agent/agent.conf, /etc/lab-rc/rc.env and functions/compose/.env" >&2
+  exit 1; }
+
+# A request id that is unique, sortable, and short enough to read in a subject.
+# Not a UUID: it becomes a NATS subject token and half of an approve/deny URL,
+# and both are read by humans on a phone.
+REQ="$(date -u +%Y%m%dT%H%M%S)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+
+payload=$(REQ="$REQ" WORKSPACE="$WORKSPACE" REASON="$REASON" MODEL="$MODEL" EFFORT="$EFFORT" python3 -c '
+import json, os, socket, getpass
+print(json.dumps({
+    "request_id": os.environ["REQ"],
+    "workspace": os.environ["WORKSPACE"],
+    "reason": os.environ["REASON"],
+    # Omitted entirely when unset, so the worker falls through to rc-policy.tsv
+    # rather than seeing an empty string it has to special-case.
+    **({"model": os.environ["MODEL"]} if os.environ.get("MODEL") else {}),
+    **({"effort": os.environ["EFFORT"]} if os.environ.get("EFFORT") else {}),
+    "requested_by": f"{getpass.getuser()}@{socket.gethostname()}",
+    "source": "lab-rc",
+}))')
+
+if ! curl -fsS --max-time 10 -o /dev/null \
+    -X POST "${INGRESS}/publish/lab.rc.request.${REQ}.submitted" \
+    -H "Authorization: Bearer ${TOKEN}" \
+    -H 'Content-Type: application/json' \
+    -d "$payload"; then
+  echo "error  the ingress did not accept the request -- nothing was queued" >&2
+  exit 1
+fi
+
+cat <<EOF
+requested  ${REQ}
+workspace  ${WORKSPACE}
+model      ${MODEL:-<policy default>}
+effort     ${EFFORT:-<policy default>}
+reason     ${REASON}
+
+Under budget it provisions immediately and the session appears on your phone.
+Over budget you get a notification with APPROVE and DENY links.
+
+  journalctl -u agent-rc-worker -f        # on agent.example.internal
+EOF

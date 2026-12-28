@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+#
+# Send a task to the lab agent (the agent host) and get on with your day.
+#
+#   lab-task "rewrite docs/dns.md against the live Pi-hole config"
+#   lab-task -f "..."               submit, then stream it live
+#   lab-task list                   what is queued, running, and recently done
+#   lab-task log <id>               the rendered transcript
+#   lab-task follow <id>            stream a run already in progress
+#   lab-task raw <id>               the untouched stream-json
+#   lab-task status <id>            one line of JSON
+#   lab-task resume <id> "..."      continue that run's session with more input
+#
+# Options: --model M  --effort L  --timeout S  --cwd DIR  --no-pull
+#          --effort is low|medium|high|xhigh|max
+#
+# Runs from the Mac over ssh, or directly on the agent host (where it notices the queue is
+# local and skips the ssh hop) -- which is what makes it usable from a phone
+# over the tailnet with nothing installed but an ssh client.
+#
+# Submitting returns as soon as the file lands. The laptop can sleep, the wifi
+# can drop, the ssh connection can die: the job is on the agent host's disk and systemd
+# owns it from there. That is the entire point.
+
+set -euo pipefail
+
+AGENT_HOST="${AGENT_HOST:-agent.example.internal}"
+AGENT_KEY="${AGENT_KEY:-$HOME/.ssh/id_ed25519}"
+QUEUE="${AGENT_QUEUE:-/var/lib/agent/queue}"
+LIB="${AGENT_LIB:-/usr/local/lib/agent}"
+
+die() { printf 'lab-task: %s\n' "$*" >&2; exit 1; }
+usage() { sed -n '3,19p' "$0" | sed 's/^# \?//'; }
+
+# `tr </dev/urandom | head -c N` ends with head closing the pipe and tr dying
+# on SIGPIPE. Under `set -o pipefail` that fails the pipeline, and under
+# `set -e` it kills the script mid-assignment -- which presents as lab-task
+# exiting silently having queued nothing. The subshell turning pipefail off is
+# the same fix, and the same comment, as lab/gen-env.sh's secret().
+rand() (
+  set +o pipefail
+  LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c "${1:-4}"
+)
+
+command -v jq >/dev/null || die "jq is required"
+
+# Local when the queue is on this machine (we are on the agent host), remote otherwise.
+[[ -d "$QUEUE" ]] && LOCAL=1 || LOCAL=0
+
+# Run a script -- supplied on OUR stdin -- on the agent box, with args.
+#
+# Everything goes through this one function rather than through interpolated
+# ssh command strings. An earlier draft built those by hand and every
+# subcommand turned into four levels of nested quoting that broke the first
+# time a prompt contained an apostrophe. Script on stdin, args through
+# printf %q, no escaping to get wrong.
+agent_sh() {
+  if [[ $LOCAL -eq 1 ]]; then
+    bash -s -- "$@"
+  else
+    [[ -r "$AGENT_KEY" ]] || die "no ssh key at $AGENT_KEY (set AGENT_KEY)"
+    ssh -o ConnectTimeout=10 -i "$AGENT_KEY" "root@$AGENT_HOST" \
+      "bash -s -- $(printf '%q ' "$@")"
+  fi
+}
+
+# The renderer lives on the agent host. Fetch it so `follow` renders identically whether
+# you are on the Mac or on the box itself.
+fetch_render() { agent_sh "$LIB" <<'EOF'
+cat "$1/render.jq"
+EOF
+}
+
+# --- subcommands ---------------------------------------------------------
+
+cmd_list() { agent_sh "$QUEUE" <<'EOF'
+Q=$1; shopt -s nullglob
+show() { for f in $1; do printf '  %s  %s\n' "$(basename "$f" .job)" \
+  "$(jq -r '.prompt' "$f" | tr '\n' ' ' | head -c 60)"; done; }
+echo 'QUEUED:';  show "$Q/inbox/*.job"
+echo 'RUNNING:'; show "$Q/running/*.job"
+echo 'RECENT:'
+# set -- so an empty queue is $# = 0 under nullglob. `ls -1t "$Q"/done/*.status`
+# looks equivalent and is not: with no matches the glob vanishes, ls falls back
+# to listing the CURRENT directory, and jq is handed a pile of filenames that
+# are not JSON.
+set -- "$Q"/done/*.status
+if [ $# -gt 0 ]; then
+  ls -1t "$@" | head -15 | while read -r f; do
+    jq -r '"  \(.id)  \(.status|ascii_upcase)  \(.duration_s // 0)s  \(.result // "" | gsub("\n";" ") | .[0:60])"' "$f"
+  done
+fi
+EOF
+}
+
+cmd_log() { agent_sh "$QUEUE" "$1" <<'EOF'
+if [ -f "$1/done/$2.log" ]; then cat "$1/done/$2.log"
+else echo "no log yet -- still queued or running? try: lab-task follow $2"; fi
+EOF
+}
+
+cmd_raw()    { agent_sh "$QUEUE" "$1" <<'EOF'
+cat "$1/done/$2.jsonl"
+EOF
+}
+
+cmd_status() { agent_sh "$QUEUE" "$1" <<'EOF'
+if [ -f "$1/done/$2.status" ]; then cat "$1/done/$2.status"
+else echo '{"status":"pending-or-running"}'; fi
+EOF
+}
+
+# The rendered .log is only written when the run ends, but the raw stream is
+# appended as it goes -- so following means tailing the raw and rendering line
+# by line.
+#
+# Polling with wc -l rather than `tail -f`: tail -f over ssh leaves a process
+# on the far side when the local end goes away (a laptop lid closing, which on
+# this box is the expected case, not the exception). This loop notices the
+# .status file, prints the tail of the stream and exits on its own.
+cmd_follow() {
+  local id=$1 rjq
+  rjq="$(mktemp)"; trap 'rm -f "$rjq"' RETURN
+  fetch_render >"$rjq"
+  [[ -s "$rjq" ]] || die "could not fetch render.jq from $AGENT_HOST"
+  agent_sh "$QUEUE" "$id" <<'EOF' | jq -r --unbuffered -f "$rjq"
+Q=$1; id=$2
+for _ in $(seq 1 60); do [ -f "$Q/done/$id.jsonl" ] && break; sleep 2; done
+[ -f "$Q/done/$id.jsonl" ] || { echo "nothing started after 2min" >&2; exit 1; }
+n=0
+while :; do
+  t=$(wc -l < "$Q/done/$id.jsonl")
+  [ "$t" -gt "$n" ] && { tail -n +$((n+1)) "$Q/done/$id.jsonl"; n=$t; }
+  if [ -f "$Q/done/$id.status" ]; then
+    sleep 1
+    t=$(wc -l < "$Q/done/$id.jsonl")
+    [ "$t" -gt "$n" ] && tail -n +$((n+1)) "$Q/done/$id.jsonl"
+    break
+  fi
+  sleep 2
+done
+EOF
+}
+
+cmd_submit() {
+  local prompt=$1 model=$2 tmo=$3 cwd=$4 pull=$5 resume=$6 follow=$7 effort=${8:-}
+  local id by job
+  # Sortable id with a random tail: two submissions in the same second must not
+  # collide, and the drain relies on lexical order being submission order.
+  id="$(date -u +%Y%m%dT%H%M%SZ)-$(rand 4)"
+  by="${USER:-unknown}@$(hostname -s 2>/dev/null || echo unknown)"
+
+  job="$(jq -cn \
+    --arg id "$id" --arg p "$prompt" --arg c "$cwd" --arg m "$model" \
+    --arg ef "$effort" \
+    --arg by "$by" --arg r "$resume" --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson t "$tmo" --argjson pl "$pull" \
+    '{id:$id,prompt:$p,cwd:$c,model:$m,effort:$ef,timeout:$t,pull:$pl,
+      resume:$r,submitted_by:$by,submitted_at:$ts}')"
+
+  # Write to a dotfile, then rename. agent-queue.path globs *.job, so the unit
+  # cannot fire on a job that is still being written -- which over ssh on a
+  # slow link is a real window, not a theoretical one.
+  agent_sh "$QUEUE" "$id" "$job" <<'EOF'
+Q=$1; id=$2; job=$3
+mkdir -p "$Q/inbox"
+printf '%s\n' "$job" > "$Q/inbox/.$id.tmp"
+mv "$Q/inbox/.$id.tmp" "$Q/inbox/$id.job"
+EOF
+
+  printf 'queued %s\n' "$id"
+  if [[ $follow -eq 1 ]]; then
+    cmd_follow "$id"; printf '\n'; cmd_status "$id" | jq .
+  else
+    printf '  lab-task follow %s   # watch it\n  lab-task log %s      # read it later\n' "$id" "$id"
+  fi
+}
+
+# --- argument handling ---------------------------------------------------
+
+MODEL="" EFFORT="" TIMEOUT=3600 CWD="/home/agent/src/workspace" PULL=true RESUME="" FOLLOW=0
+POS=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --model)   MODEL=${2:?--model needs a value}; shift 2 ;;
+    --effort)
+      EFFORT=${2:?--effort needs a value}; shift 2
+      # Same list as labfn/rc.py's EFFORTS and lab-rc's; canonical there.
+      case " low medium high xhigh max " in
+        *" ${EFFORT} "*) ;;
+        *) die "effort '${EFFORT}' is not one of: low medium high xhigh max" ;;
+      esac ;;
+    --timeout) TIMEOUT=${2:?--timeout needs a value}; shift 2 ;;
+    --cwd)     CWD=${2:?--cwd needs a value}; shift 2 ;;
+    --no-pull) PULL=false; shift ;;
+    -f|--follow) FOLLOW=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; while [[ $# -gt 0 ]]; do POS+=("$1"); shift; done ;;
+    -*) die "unknown option $1" ;;
+    *)  POS+=("$1"); shift ;;
+  esac
+done
+[[ ${#POS[@]} -gt 0 ]] || { usage; exit 1; }
+
+case "${POS[0]}" in
+  list)   cmd_list ;;
+  log)    [[ ${#POS[@]} -ge 2 ]] || die "log needs an id";    cmd_log "${POS[1]}" ;;
+  raw)    [[ ${#POS[@]} -ge 2 ]] || die "raw needs an id";    cmd_raw "${POS[1]}" ;;
+  status) [[ ${#POS[@]} -ge 2 ]] || die "status needs an id"; cmd_status "${POS[1]}" | jq . ;;
+  follow) [[ ${#POS[@]} -ge 2 ]] || die "follow needs an id"; cmd_follow "${POS[1]}" ;;
+  resume)
+    [[ ${#POS[@]} -ge 3 ]] || die "resume needs an id and a prompt"
+    sid="$(cmd_status "${POS[1]}" | jq -r '.session_id // ""')"
+    [[ -n "$sid" ]] || die "no session_id recorded for ${POS[1]}"
+    cmd_submit "${POS[2]}" "$MODEL" "$TIMEOUT" "$CWD" "$PULL" "$sid" "$FOLLOW" "$EFFORT" ;;
+  *)      cmd_submit "${POS[*]}" "$MODEL" "$TIMEOUT" "$CWD" "$PULL" "$RESUME" "$FOLLOW" "$EFFORT" ;;
+esac

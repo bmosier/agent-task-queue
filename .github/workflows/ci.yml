@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check bash scripts & Python web tools
+        run: |
+          bash -n agent-runner lab-task lab-job lab-rc statusline.sh deploy.sh install.sh
+          bash -n rc/jobsmoke rc/lab-coverage rc/lab-jobs rc/deploy.sh rc/install.sh
+          python3 -m py_compile agent-submit.py rc/jobs-page.py
+
+      - name: Validate JSONL fixtures and jq transcript renderer
+        run: |
+          for f in tests/fixtures/*.jsonl; do
+            jq -e . "$f" >/dev/null
+          done
+          jq -f render.jq tests/fixtures/limit-2026-10-12.jsonl >/dev/null
+
+      - name: Run agent-runner integration test suite (26 assertions)
+        run: bash tests/test-agent-runner.sh

@@ -1,0 +1,276 @@
+#!/bin/bash
+# jobsmoke -- exercise the agent job tier on the agent host, visibly.
+#
+# Rounds publish to the ingress directly rather than through `lab-job`, even
+# though that front door now exists (§11, built 2026-09-20). The contract is the
+# SUBJECT, not a CLI -- and more practically, `lab-job` mints its own id and
+# refuses an empty prompt, so it cannot submit the malformed input the `refuse`
+# round exists to have job_admit decline.
+#
+#   jobsmoke render <round>    print what a round would submit, and send nothing
+#   jobsmoke submit <round>    one | burst | slow | refuse | tight
+#   jobsmoke status            what a human would look at, in that order
+#   jobsmoke clean [--yes]     list, then optionally remove, smoke worktrees
+#
+# There was a `feed` subcommand here until 2026-09-20, standing in for the one
+# hop the the workflow host image was missing (`jobfeed.py`). The image was rebuilt, the
+# bridge carries `lab.job` itself, and both were deleted the same day -- which
+# is what the file said to do. If you are reading this in a git log wondering
+# where it went: the real bridge does that job now, and a stand-in left lying
+# around is how you end up unsure which one a green run exercised.
+#
+# THE ROUNDS, and what each one is actually asking
+#
+#   one     Does a job go all the way through? Worktree cut outside every
+#           checkout, executor handed to systemd, haiku runs, a commit lands on
+#           job/<id>, status file written, watch resolved. The cheapest possible
+#           proof that the tier is wired together at all.
+#   burst   Three at once against max_concurrent 2 -- the ADVERSARIAL version,
+#           and the one that found the slot race on 2026-09-20: three
+#           admissions each asked systemd for the count before any of them had
+#           launched, and all three went through a ceiling of two. Keep it as
+#           the test that the re-count under `_SLOT` in job_admit holds.
+#   slow    One long job (about two minutes), used to fill a slot on purpose.
+#           Submit it twice, then `submit one`, and the third job QUEUES --
+#           visibly, with a deadline -- and starts when a slot frees. That is
+#           the queue demonstrated deterministically, without depending on
+#           winning a race.
+#   refuse  Three submissions that must all be told no, for three different
+#           reasons: a workspace with no policy row (default-deny), a
+#           submission with no prompt, and an id whose shape is unusable. None
+#           of them may cut a worktree or start anything.
+#   tight   The unhappy paths, on job-smoke-tight: a 60s ceiling the executor
+#           actually hits (timeout(1) returns 124, status=timeout) and
+#           queue_ttl_s=0, so the third submission is REFUSED rather than
+#           queued. A minute to watch instead of the two hours the workspace-repo
+#           row would cost.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PY="${JOBSMOKE_PY:-/opt/rc-worker/venv/bin/python}"
+# Submissions go through the real front door now. `lab-job` publishes to the
+# ingress and the bridge on the workflow host carries it -- so a green round here exercises
+# the same path a human does, with nothing standing in for anything.
+LAB_JOB="${JOBSMOKE_LAB_JOB:-$HERE/../lab-job}"
+ENVFILE="${JOBSMOKE_ENV:-/etc/lab-rc/rc.env}"
+REPO="${JOBSMOKE_REPO:-/home/agent/src/workspace}"
+JOBSDIR="${AGENT_JOBS:-/home/agent/jobs}"
+QUEUE="${AGENT_QUEUE:-/var/lib/agent/queue}"
+PAGE="${JOBSMOKE_PAGE:-http://127.0.0.1:8098}"
+
+# Reused by `submit`; harmless for the read-only subcommands. Seconds are in
+# the tag because the queue round submits three times in quick succession and a
+# minute-resolution tag would mint the same job id twice -- which job_admit
+# would correctly treat as a duplicate delivery and skip, making the round look
+# like the queue had swallowed something.
+TAG="smoke-$(date -u +%m%d%H%M%S)"
+
+# `mktemp` dies with "No such file or directory" naming a path nobody chose if
+# TMPDIR is unset and /tmp is gone. That is not hypothetical on this box:
+# restarting a unit with PrivateTmp=true replaces its private /tmp mount
+# namespace, and every shell started before the restart is left holding a /tmp
+# that no longer exists (docs/known-issues.md #31).
+check_tmp() {
+  local t="${TMPDIR:-/tmp}"
+  [ -d "$t" ] && [ -w "$t" ] && return 0
+  echo "no writable temp directory at $t." >&2
+  echo "Set TMPDIR and re-run:  TMPDIR=\"\$HOME/.cache\" $0 $*" >&2
+  echo "If this shell predates a agent-rc-worker restart, its private /tmp is" >&2
+  echo "gone -- see docs/known-issues.md #31. The tier is fine; the shell is not." >&2
+  exit 1
+}
+
+load_env() {
+  [ -r "$ENVFILE" ] || { echo "no $ENVFILE -- run this on the agent host" >&2; exit 1; }
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENVFILE"
+  set +a
+}
+
+# `systemd-run --user` and `systemctl --user` need both of these, and a system
+# unit with User=agent inherits neither. Same two variables install.sh writes
+# into the worker's drop-in, for the same reason.
+user_bus() {
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+}
+
+# A prompt that is slow but CHEAP, and slow for a reason the MODEL cannot
+# shorten. The first version asked for forty small git calls; haiku noticed it
+# could answer in one and finished in 12 seconds, which made the queue round
+# prove nothing. Wall-clock has to come from the command, not from the amount
+# of work -- a sleep is the only thing a faster model cannot optimise away.
+SLOW_PROMPT='Run exactly this one Bash command and nothing else, then reply with the single word done: for i in 1 2 3 4 5 6 7 8 9 10; do sleep 10; done; echo finished. Do not create, modify or commit any file, and do not run anything else.'
+
+round_json() {
+  local round=$1 out=$2
+  case "$round" in
+    one)    cat >"$out" <<EOF
+[{"job_id":"$TAG-1","workspace":"job-smoke","submitted_by":"jobsmoke",
+  "prompt":"Do exactly this and nothing else. 1) Create a file named $TAG-1.txt in the root of this worktree containing two lines: the absolute path of the current directory, and the current git branch name. 2) Stage and commit it with the message 'smoke: $TAG-1'. 3) Reply with one line: the branch name you committed on. Do not read or modify any other file, do not create a worktree, and do not push."}]
+EOF
+      ;;
+    burst)  { echo "["
+              for n in 1 2 3; do
+                [ "$n" = 1 ] || echo ","
+                cat <<EOF
+{"job_id":"$TAG-b$n","workspace":"job-smoke","submitted_by":"jobsmoke",
+ "prompt":"Do exactly this and nothing else. 1) Create a file named $TAG-b$n.txt in the root of this worktree containing two lines: the absolute path of the current directory, and the current git branch name. 2) Stage and commit it with the message 'smoke: $TAG-b$n'. 3) Reply with one line: the branch name you committed on. Do not read or modify any other file, do not create a worktree, and do not push."}
+EOF
+              done
+              echo "]"; } >"$out"
+      ;;
+    refuse) cat >"$out" <<EOF
+[{"job_id":"$TAG-r1","workspace":"not-a-workspace","submitted_by":"jobsmoke",
+  "prompt":"This must never run. If you are reading this, default-deny failed."},
+ {"job_id":"$TAG-r2","workspace":"job-smoke","submitted_by":"jobsmoke","prompt":""},
+ {"job_id":"abc","workspace":"job-smoke","submitted_by":"jobsmoke",
+  "prompt":"This must never run: the id is too short to be usable as a path, a unit name and a branch."}]
+EOF
+      ;;
+    tight)  { echo "["
+              for n in 1 2 3; do
+                [ "$n" = 1 ] || echo ","
+                cat <<EOF
+{"job_id":"$TAG-t$n","workspace":"job-smoke-tight","submitted_by":"jobsmoke",
+ "prompt":$(printf '%s' "$SLOW_PROMPT" | "$PY" -c 'import json,sys;print(json.dumps(sys.stdin.read()))')}
+EOF
+              done
+              echo "]"; } >"$out"
+      ;;
+    slow)   cat >"$out" <<EOF
+[{"job_id":"$TAG-s","workspace":"job-smoke","submitted_by":"jobsmoke",
+  "prompt":$(printf '%s' "$SLOW_PROMPT" | "$PY" -c 'import json,sys;print(json.dumps(sys.stdin.read()))')}]
+EOF
+      ;;
+    *) echo "unknown round: $round (one|burst|refuse|slow|tight)" >&2; exit 2 ;;
+  esac
+}
+
+case "${1:-}" in
+  render)
+    # Publishes nothing. Here because a round is a prompt, and a prompt is the
+    # part of a test nobody reviews until it has already run somewhere.
+    round="${2:-}"
+    [ -n "$round" ] || { echo "usage: jobsmoke render one|burst|refuse|tight" >&2; exit 2; }
+    check_tmp "$@"
+    tmp="$(mktemp -t jobsmoke-XXXXXX.json)"
+    trap 'rm -f "$tmp"' EXIT
+    round_json "$round" "$tmp"
+    "$PY" -m json.tool "$tmp"
+    ;;
+
+  submit)
+    round="${2:-}"
+    [ -n "$round" ] || { echo "usage: jobsmoke submit one|burst|refuse|tight" >&2; exit 2; }
+    check_tmp "$@"
+    load_env
+    tmp="$(mktemp -t jobsmoke-XXXXXX.json)"
+    trap 'rm -f "$tmp"' EXIT
+    round_json "$round" "$tmp"
+    echo "round=$round tag=$TAG"
+    command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+    # Published straight to the ingress rather than through `lab-job`, for one
+    # reason: `lab-job` mints its own id and refuses an empty prompt, and the
+    # `refuse` round exists to submit a MALFORMED id and an empty prompt and
+    # watch job_admit decline them. A front door that sanitises its input
+    # cannot test the thing behind it rejecting bad input.
+    #
+    # Everything else about the path is real: same subject, same ingress, same
+    # bridge, same Hatchet event the front door produces.
+    jq -c '.[]' "$tmp" | while read -r entry; do
+      id=$(jq -r '.job_id' <<<"$entry")
+      ws=$(jq -r '.workspace' <<<"$entry")
+      code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
+        -X POST "${LAB_INGRESS:-https://hook.example.internal}/publish/lab.job.${id}.submitted" \
+        -H "Authorization: Bearer ${INGRESS_TOKEN}" \
+        -H 'Content-Type: application/json' -d "$entry" 2>&1) || code="ERR"
+      printf '  %-30s ws=%-17s ingress=%s\n' "$id" "$ws" "$code"
+    done
+    echo
+    echo "⚠️ 202 means the event reached the SPINE, not that anything ran."
+    echo "   Confirm with:  jobsmoke status   |   $PAGE/   |   lab-jobs"
+    ;;
+
+  status)
+    user_bus
+    echo "=== $(date -u +%FT%TZ) ==="
+    echo
+    echo "== page summary =="
+    curl -s "$PAGE/api/summary" || true; echo
+    echo
+    echo "== lab-jobs =="
+    lab-jobs 2>&1 | head -30 || true
+    echo
+    echo "== transient units (the box's own view of the budget) =="
+    systemctl --user list-units --no-legend --plain 'lab-job-*.service' 2>&1 || true
+    echo
+    echo "== worktrees =="
+    git -C "$REPO" worktree list 2>&1 || true
+    echo
+    echo "== newest results =="
+    ls -1t "$QUEUE/done" 2>/dev/null | head -10 || true
+    echo
+    echo "== agent-runner =="
+    journalctl -t agent-runner --since '-30min' --no-pager -o cat 2>&1 | tail -15 || true
+    ;;
+
+  clean)
+    # ⚠️ IRREVERSIBLE, and the only thing here that deletes anything. Gated
+    # behind --yes, lists first, and never looks outside job/smoke-*.
+    #
+    # ⚠️ A DIRTY TREE IS KEPT, exactly as labfn/jobs.py:sweep_verdict keeps one,
+    # and the first smoke run is why this is not theoretical: the job that came
+    # through the QUEUE wrote its file and never committed it, so its worktree
+    # held the only copy of its work. An earlier version of this used
+    # `worktree remove --force` on everything and would have thrown that away
+    # while demonstrating the rule that says not to.
+    #
+    # The branch is only dropped once its tree is gone, and with -D rather than
+    # the sweep's -d: a smoke branch is meant to be thrown away, and its one
+    # commit is never merged anywhere. That is the single place this is
+    # deliberately more destructive than the sweep.
+    echo "smoke worktrees under $JOBSDIR:"
+    found=0
+    for d in "$JOBSDIR"/smoke-*; do
+      [ -d "$d" ] || continue
+      found=1
+      if [ -n "$(git -C "$d" status --porcelain 2>&1)" ]; then
+        echo "  $d   DIRTY -- will be KEPT"
+      else
+        echo "  $d"
+      fi
+    done
+    [ "$found" = 1 ] || echo "  (none)"
+    echo "smoke branches:"
+    git -C "$REPO" for-each-ref --format='  %(refname:short)' 'refs/heads/job/smoke-*' || true
+    if [ "${2:-}" != "--yes" ]; then
+      echo
+      echo "nothing removed. Re-run with --yes to remove the CLEAN ones above."
+      exit 0
+    fi
+    for d in "$JOBSDIR"/smoke-*; do
+      [ -d "$d" ] || continue
+      id="$(basename "$d")"
+      if [ -n "$(git -C "$d" status --porcelain 2>&1)" ]; then
+        echo "KEPT $d -- uncommitted changes, and this is the only copy"
+        continue
+      fi
+      # No --force: git refuses a tree with changes on its own, which is a
+      # second guard behind the check above rather than a substitute for it.
+      if git -C "$REPO" worktree remove "$d"; then
+        echo "removed $d"
+        git -C "$REPO" branch -D "job/$id" >/dev/null 2>&1 || true
+      else
+        echo "KEPT $d -- git refused to remove it"
+      fi
+    done
+    git -C "$REPO" worktree prune
+    ;;
+
+  *)
+    sed -n '2,30p' "$0"
+    exit 2
+    ;;
+esac
